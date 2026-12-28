@@ -1,31 +1,16 @@
-import { execFile } from "node:child_process";
-import path from "node:path";
-import { promisify } from "node:util";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { McpCapabilityEntry } from "./types.js";
 import type { ExecutionContext } from "./policy.js";
 
-// Run taskkill against the still-owned child before closing its pipes. Once the
-// launcher has exited its PID can be reused, and its tree can no longer be followed.
+// SDK close ends stdin and gives the server a chance to release its own
+// workers. Escalation targets only the ChildProcess it spawned. A descendant
+// may be the user's browser, so never infer ownership from a process tree.
 export class ManagedStdio extends StdioClientTransport {
   #closing?: Promise<void>;
   override close(): Promise<void> {
-    return this.#closing ??= this.stop();
-  }
-
-  private async stop(): Promise<void> {
-    const pid = this.pid;
-    if (process.platform === "win32" && pid && process.env.SystemRoot) {
-      try {
-        await promisify(execFile)(path.join(process.env.SystemRoot, "System32", "taskkill.exe"),
-          ["/PID", String(pid), "/T", "/F"], { windowsHide: true, timeout: 5000 });
-      } catch {
-        if (this.pid) process.stderr.write("[capability-hub] Windows tree stop failed, closing child via SDK\n");
-      }
-    }
-    await super.close();
+    return this.#closing ??= super.close();
   }
 }
 

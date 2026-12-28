@@ -1,6 +1,6 @@
 {
   "name": "@neoxider/mcp-hub",
-  "version": "0.14.0",
+  "version": "0.14.1",
   "description": "Lazy MCP broker with separate discovery and action tools, signed approvals and per-tool policy",
   "type": "module",
   "private": false,

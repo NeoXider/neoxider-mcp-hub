@@ -89,8 +89,18 @@ if (mode === "runtime") {
     content: [{ type: "image", data: "AQID", mimeType: "image/png" }],
   }));
   server.registerTool("crash", { inputSchema: {} }, async () => process.exit(1));
+  // The fixture owns this worker's stdin. Losing that pipe also releases
+  // the worker if the fixture exits unexpectedly.
+  const workers = new Set<NodeJS.WritableStream>();
+  process.stdin.once("end", () => {
+    for (const pipe of workers) pipe.end();
+  });
   server.registerTool("grandchild", { inputSchema: {} }, async () => {
-    const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { windowsHide: true, stdio: "ignore" });
+    const child = spawn(process.execPath, ["-e", "process.stdin.resume(); setTimeout(() => process.exit(), 30000).unref()"],
+      { windowsHide: true, stdio: ["pipe", "ignore", "ignore"] });
+    workers.add(child.stdin);
+    child.once("close", () => workers.delete(child.stdin));
+    if (process.stdin.readableEnded) child.stdin.end();
     return { content: [{ type: "text", text: String(child.pid) }] };
   });
   server.registerResource("sample", "test://sample", {}, async (uri) => ({

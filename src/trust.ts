@@ -12,7 +12,7 @@ const packagedCatalog = fileURLToPath(new URL("../../data/catalog.json", import.
 // Generated from the canonical parsed entries and LF-normalized bundled files.
 // Never derive these values from the installation being checked at runtime.
 const bundled = new Map([
-  ["demo-echo", ["ca2d4c6d3113ea56b14dfb4c3704502f82ceecf7f1ad7e62066e4ea40bf0abcd", "93e941cc3e8ae63eefd94403359d561b13aa5b3db3a673120c4fa5aea2c5917e"]],
+  ["demo-echo", ["ca2d4c6d3113ea56b14dfb4c3704502f82ceecf7f1ad7e62066e4ea40bf0abcd", "eaf6816ecbe062d2c58e2709032ff6d2457e83e458d50dae4230b5d63ac56838"]],
   ["ml-experiment-review", ["21d1dd9c56b43fb1263088fe64d0a68408f29786de41d8fc77be18e77413cf0e", "b14248fc31ab11ef31649999761675be44f23ae37de91ccba250b8eda1757ec5"]],
 ]);
 

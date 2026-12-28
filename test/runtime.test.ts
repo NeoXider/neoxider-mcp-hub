@@ -6,7 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { CatalogRepository } from "../src/catalog.js";
-import { ToolInventory } from "../src/runtime.js";
+import { ManagedStdio, ToolInventory } from "../src/runtime.js";
 import { CapabilityHub } from "../src/manager.js";
 import type { McpCapabilityEntry } from "../src/types.js";
 
@@ -136,7 +136,7 @@ test("catalog parse failure disables active servers", async (t) => {
   assert.deepEqual(hub.status().structuredContent?.enabled, []);
 });
 
-test("Windows disable reaps the owned fixture grandchild", { skip: process.platform !== "win32" }, async (t) => {
+test("disable lets the server release its own fixture worker on EOF", async (t) => {
   const { hub } = await setup(t, { toolPolicy: { grandchild: "allow" } });
   const result = await hub.call(name, "grandchild", {}, signal);
   const pid = Number(text(result));
@@ -144,6 +144,57 @@ test("Windows disable reaps the owned fixture grandchild", { skip: process.platf
   process.kill(pid, 0);
   await hub.disable(name);
   assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+});
+
+test("stdio close delivers EOF and leaves an independently running application alone", async (t) => {
+  // A harmless, bounded Node process stands in for a browser launched by the server.
+  // It can prove it survived shutdown only by responding to a *later* release file.
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-stdio-"));
+  const file = (name: string) => path.join(root, name);
+  const marker = async (name: string) => {
+    for (let attempt = 0; attempt < 250; attempt++) {
+      try {
+        const message = await readFile(file(name), "utf8");
+        if (message) return message;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+      await delay(20);
+    }
+    throw new Error("Missing marker: " + name);
+  };
+  const helper = `
+    const fs = require("node:fs");
+    fs.writeFileSync("ready", "started");
+    const timer = setInterval(() => {
+      if (!fs.existsSync("release")) return;
+      clearInterval(timer);
+      fs.writeFileSync("finished", "survived");
+    }, 20);
+    setTimeout(() => process.exit(1), 15000).unref();
+  `;
+  const launcher = `
+    const fs = require("node:fs");
+    process.stdin.once("end", () => fs.writeFileSync("eof", "graceful"));
+    process.stdin.resume();
+    require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(helper)}],
+      { stdio: "ignore", windowsHide: true, detached: true }).unref();
+  `;
+  const transport = new ManagedStdio({ command: process.execPath, args: ["-e", launcher], cwd: root });
+  t.after(async () => {
+    await transport.close();
+    await writeFile(file("release"), "stop");
+    await marker("finished").catch(() => undefined);
+    await rm(root, { recursive: true, force: true, maxRetries: 5 });
+  });
+  await transport.start();
+  assert.equal(await marker("ready"), "started");
+  const closed = transport.close();
+  assert.equal(transport.close(), closed);
+  await closed;
+  assert.equal(await marker("eof"), "graceful");
+  await writeFile(file("release"), "stop");
+  assert.equal(await marker("finished"), "survived");
 });
 
 test("tool change bursts serialize and block readers until the latest verification", async () => {

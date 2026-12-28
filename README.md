@@ -1,7 +1,7 @@
 # NeoXider MCP Hub
 
 [![CI](https://github.com/NeoXider/neoxider-mcp-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/NeoXider/neoxider-mcp-hub/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-0.14.0-8b79ff)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.14.1-8b79ff)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 Give an agent one catalog of MCP servers and skills. The hub starts a child
@@ -15,10 +15,10 @@ files. You review what can run and decide which child calls need confirmation.
 
 ## Quick start
 
-Use Node.js 22.19 or newer. Install the pinned [0.14.0 release bundle](https://github.com/NeoXider/neoxider-mcp-hub/releases/download/v0.14.0/neoxider-mcp-hub-0.14.0.tgz).
+Use Node.js 22.19 or newer. Install the pinned [0.14.1 release bundle](https://github.com/NeoXider/neoxider-mcp-hub/releases/download/v0.14.1/neoxider-mcp-hub-0.14.1.tgz).
 
 ```sh
-npm install -g https://github.com/NeoXider/neoxider-mcp-hub/releases/download/v0.14.0/neoxider-mcp-hub-0.14.0.tgz
+npm install -g https://github.com/NeoXider/neoxider-mcp-hub/releases/download/v0.14.1/neoxider-mcp-hub-0.14.1.tgz
 capability-hub-admin doctor
 capability-hub-client --action search --query demo
 ```
@@ -30,7 +30,7 @@ second should return `5` and starts only the bundled demo server.
 To build from source, use the same release tag and the repository lockfile.
 
 ```sh
-git clone --branch v0.14.0 https://github.com/NeoXider/neoxider-mcp-hub.git
+git clone --branch v0.14.1 https://github.com/NeoXider/neoxider-mcp-hub.git
 cd neoxider-mcp-hub
 pnpm install --frozen-lockfile
 pnpm build
@@ -77,7 +77,7 @@ claude mcp add --transport stdio capability_hub -- neoxider-mcp-hub --client cla
 For DeepSeek Harness, install the native bundle and restart the profile.
 
 ```sh
-dsh plugin --profile web add https://github.com/NeoXider/neoxider-mcp-hub/releases/download/v0.14.0/neoxider-mcp-hub-0.14.0.tgz
+dsh plugin --profile web add https://github.com/NeoXider/neoxider-mcp-hub/releases/download/v0.14.1/neoxider-mcp-hub-0.14.1.tgz
 ```
 
 The native bundle sets `clientId: dsh`. Alternatively, adapt the

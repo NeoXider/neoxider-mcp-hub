@@ -5,6 +5,15 @@ All notable changes to NeoXider MCP Hub are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.1] - 2026-12-28
+
+### Fixed
+
+- On Windows, disabling a server could also close a browser the server had
+  launched for the user. Shutdown now closes the server's stdin first and
+  limits forced termination to the direct child. Servers remain responsible
+  for releasing their own workers.
+
 ## [0.14.0] - 2026-12-28
 
 ### Migration
