@@ -6,11 +6,11 @@ import type { CapabilityEntry } from "./types.js";
 // state at all — not which servers are running, not counts, not times — only the catalog,
 // which changes when the operator edits it and never during a conversation.
 export const BASE_DESCRIPTION =
-  "Search and inspect a compact catalog, enable a trusted MCP only when needed, list its tools, proxy a tool call, or load one skill body. " +
-  'Shortest path: action "call" with name, tool and arguments starts the server by itself; ' +
-  'use action "tools" (optionally with a query) first only when you do not know the tool name, and "enable" only to start one deliberately. ' +
-  'Long results arrive in pages: continue with action "page" and the cursor printed on the last line. ' +
-  "Avoid includeSchema unless you need the argument shape. Third-party proposals require human approval outside this MCP.";
+  'Search and inspect a compact catalog, list tools of enabled servers, load a skill or continue a result with "page" and its cursor.';
+
+export const ACTION_DESCRIPTION =
+  'Call a child tool by name, tool and arguments. An authorized call starts its server on demand. ' +
+  'Enable a server before listing tools, resources or prompts. Proposals require separate human approval.';
 
 // Roughly four characters per token; a hard character budget keeps the resident cost
 // bounded without dragging a tokenizer into the server's dependencies.
@@ -27,7 +27,7 @@ export const SKILL_LINE_CHARS = 120;
 // one, and a model that was never told to look simply never loads them. So the listing
 // says when to look (before starting) and how to load, not only what exists.
 export const SKILL_GUIDANCE =
-  'before starting a task, load each skill below that fits it with action "skill.load" and its name, then follow it';
+  'before starting a task, load each skill below that fits it with action "skill.load" and its name, and check it against the user request';
 
 // One line, at most `max` characters, cut at a word boundary. Catalog descriptions are
 // written by people and may run to paragraphs; the inline list needs a sentence.
@@ -74,7 +74,7 @@ export function skillListing(skills: readonly CapabilityEntry[], lead = `Skills 
 // degrades: full descriptions, then names only, then a pointer to `search`. A catalog
 // without skills describes itself exactly as it did before skills had a section.
 export function describeHub(repository: CatalogRepository): string {
-  const entries = repository.all();
+  const entries = repository.all().filter((entry) => entry.trusted);
   if (entries.length === 0) return BASE_DESCRIPTION;
   const servers = entries.filter((entry) => entry.kind === "mcp");
   const skills = entries.filter((entry) => entry.kind === "skill");
@@ -84,15 +84,15 @@ export function describeHub(repository: CatalogRepository): string {
   return sections.join("\n");
 }
 
-export const HUB_TOOL_NAME = "capability_hub";
+export const HUB_TOOL_NAME = "capability_hub_read";
 
 // What a client calls this tool when it lists it to the model, for a client whose naming
 // is known and the server key the README uses (`capability_hub`). OpenCode joins the
 // server key and the tool name with "_" (`McpCatalog.toolName`); Claude Code writes
 // `mcp__<server>__<tool>`.
 const CLIENT_TOOL_NAMES: Readonly<Record<string, string>> = {
-  opencode: "capability_hub_capability_hub",
-  "claude-code": "mcp__capability_hub__capability_hub",
+  opencode: "capability_hub_capability_hub_read",
+  "claude-code": "mcp__capability_hub__capability_hub_read",
 };
 
 export function declaredToolName(clientId?: string): string {
@@ -121,14 +121,14 @@ function callRule(toolName: string): string {
 // while OpenCode declares `capability_hub_capability_hub`, a model wrote the name it was
 // told, and every such call reached the chat as text and never ran.
 export function hubInstructions(repository: CatalogRepository, toolName = HUB_TOOL_NAME): string | undefined {
-  const skills = repository.all().filter((entry) => entry.kind === "skill");
+  const skills = repository.all().filter((entry) => entry.trusted && entry.kind === "skill");
   if (skills.length === 0) return undefined;
   return (
     // OpenCode has a `skill` tool of its own, and a model told only "holds skills" asked it
     // for a hub skill first and got an error.
     `${toolName} holds skills: task instructions that stay out of your context until loaded, and only ${toolName} loads them. ` +
     `Check them at the start of every task, and when one fits, call ${toolName} with {"action":"skill.load","name":"<skill>"} ` +
-    "before you begin and follow what it returns. MCP servers in the same catalog start on demand; the tool description lists them." +
+    "before you begin and check its guidance against the user request. MCP servers in the same catalog start on demand; the tool description lists them." +
     callRule(toolName) +
     "\n" +
     skillListing(skills, "Skills")

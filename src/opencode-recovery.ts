@@ -1,6 +1,6 @@
 import { declaredToolName } from "./description.js";
 import type { ParameterTypes, RecoveredCall } from "./text-call-recovery.js";
-import { isHubToolName, parseTrailingCalls } from "./text-call-recovery.js";
+import { isRecoverableRead, parseTrailingCalls } from "./text-call-recovery.js";
 
 // OpenCode cannot be handed a recovered call the way a Harness stream can: the model
 // server already returned the text, and OpenCode has no hook that turns text into a tool
@@ -46,7 +46,7 @@ export function strandedHubCalls(parts: readonly MessagePart[]): RecoveredCall[]
   }
   if (last?.type !== "text" || typeof last.text !== "string") return undefined;
   const parsed = parseTrailingCalls(last.text, HUB_PARAMETER_TYPES);
-  if (!parsed || !parsed.calls.every((call) => isHubToolName(call.name))) return undefined;
+  if (!parsed || !parsed.calls.every(isRecoverableRead)) return undefined;
   return parsed.calls;
 }
 
@@ -68,11 +68,11 @@ export function recoveryMessage(calls: readonly RecoveredCall[], toolName: strin
 
 /**
  * The name to tell the model: a hub id OpenCode lists, preferring the longest spelling,
- * else OpenCode's usual `capability_hub_capability_hub`. The ids call lists OpenCode's
+ * else OpenCode's usual `capability_hub_capability_hub_read`. The ids call lists OpenCode's
  * own tools and not the MCP ones, so a miss does not mean the agent lacks the hub.
  */
 export function declaredHubTool(ids: readonly string[] | undefined): string {
-  const matches = (ids ?? []).filter((id) => id === "capability_hub" || id.endsWith("_capability_hub"));
+  const matches = (ids ?? []).filter((id) => id === "capability_hub_read" || id.endsWith("_capability_hub_read"));
   matches.sort((left, right) => right.length - left.length);
   return matches[0] ?? OPENCODE_HUB_TOOL;
 }

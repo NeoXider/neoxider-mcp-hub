@@ -42,11 +42,16 @@ async function fixture(): Promise<{ catalogPath: string; stateDir: string; root:
     }),
     "utf8",
   );
-  return { catalogPath, stateDir: path.join(root, "state"), root };
+  await writeFile(path.join(root, "skills", "open-skill.md"), "# Open");
+  const stateDir = path.join(root, "state");
+  const repository = new CatalogRepository(catalogPath, stateDir, undefined, root + "-trust");
+  await repository.trust("open-skill");
+  await repository.trust("restricted-skill");
+  return { catalogPath, stateDir, root };
 }
 
 async function loadedCatalog(catalogPath: string, stateDir: string, clientId?: string): Promise<CatalogRepository> {
-  const repository = new CatalogRepository(catalogPath, stateDir, clientId);
+  const repository = new CatalogRepository(catalogPath, stateDir, clientId, path.dirname(catalogPath) + "-trust");
   await repository.load();
   return repository;
 }
@@ -112,7 +117,7 @@ test("through a real MCP client, --client decides whose list names the skill", a
   const spawn = (clientId: string | undefined) => {
     const args = [serverPath, "--catalog", catalogPath, "--state", stateDir];
     if (clientId !== undefined) args.push("--client", clientId);
-    return new StdioClientTransport({ command: process.execPath, args, stderr: "pipe" });
+    return new StdioClientTransport({ command: process.execPath, args, stderr: "pipe", env: { NEOXIDER_HUB_TRUST_DIR: path.dirname(catalogPath) + "-trust" } });
   };
 
   const scoped = new Client({ name: "capability-hub-clients-e2e", version: "0.1.0" });
@@ -128,9 +133,9 @@ test("through a real MCP client, --client decides whose list names the skill", a
     assert.match(JSON.stringify(scopedTools.tools[0]?.description), /restricted-skill/);
     assert.doesNotMatch(JSON.stringify(unscopedTools.tools[0]?.description), /restricted-skill/);
 
-    const loaded = await scoped.callTool({ name: "capability_hub", arguments: { action: "skill.load", name: "restricted-skill" } });
+    const loaded = await scoped.callTool({ name: "capability_hub_read", arguments: { action: "skill.load", name: "restricted-skill" } });
     assert.match(textOf(loaded), /The body\./);
-    const refused = await unscoped.callTool({ name: "capability_hub", arguments: { action: "skill.load", name: "restricted-skill" } });
+    const refused = await unscoped.callTool({ name: "capability_hub_read", arguments: { action: "skill.load", name: "restricted-skill" } });
     assert.match(textOf(refused), /Unknown capability/);
   } finally {
     await Promise.allSettled([scoped.close(), unscoped.close()]);
@@ -164,7 +169,7 @@ test("excludeClients hides an entry from the ids it names, and wins over clients
   const opencode = await loadedCatalog(catalogPath, stateDir, "opencode");
   assert.deepEqual(opencode.all().map((entry) => entry.name), ["open-skill"], "every other id still sees it");
   const unscoped = await loadedCatalog(catalogPath, stateDir);
-  assert.deepEqual(unscoped.all().map((entry) => entry.name), ["open-skill"], "a process without an id is not excluded");
+  assert.deepEqual(unscoped.all().map((entry) => entry.name), [], "a process without an id cannot access excluded entries");
 
   const codex = await loadedCatalog(catalogPath, stateDir, "codex");
   assert.deepEqual(codex.all().map((entry) => entry.name), ["open-skill"], "an exclusion beats the clients list");

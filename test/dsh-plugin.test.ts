@@ -9,7 +9,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import type { ToolRunContext } from "@deepseek-ai/dsh-tools";
 import { apply, Config, inject, name } from "../src/dsh-plugin.js";
 import type { CapabilityHubPluginConfig } from "../src/dsh-plugin.js";
-import { hubInputShape } from "../src/schema.js";
+import { readInputSchema } from "../src/schema.js";
 
 interface CapturedDefinition {
   name: string;
@@ -36,11 +36,12 @@ type StreamListener = (
 
 async function applyWithEmptyCatalog(config: CapabilityHubPluginConfig = {}): Promise<{
   definition: CapturedDefinition;
-  streamListener: StreamListener;
+  mutation: CapturedDefinition;
+  streamListener: StreamListener | undefined;
   dispose: () => Promise<void>;
 }> {
   const { catalogPath, stateDir } = await emptyCatalog();
-  let captured: CapturedDefinition | undefined;
+  const captured: CapturedDefinition[] = [];
   let streamListener: StreamListener | undefined;
   const fakeCtx = {
     on: (event: string, listener: StreamListener, options: { global?: boolean }): (() => void) => {
@@ -51,15 +52,15 @@ async function applyWithEmptyCatalog(config: CapabilityHubPluginConfig = {}): Pr
     },
     tools: {
       register: (definition: unknown): (() => void) => {
-        captured = definition as CapturedDefinition;
+        captured.push(definition as CapturedDefinition);
         return () => undefined;
       },
     },
   } as unknown as Parameters<typeof apply>[0];
   const dispose = await apply(fakeCtx, { catalogPath, stateDir, ...config });
-  assert.ok(captured, "apply registers exactly one tool");
-  assert.ok(streamListener, "apply listens on llm/stream");
-  return { definition: captured, streamListener, dispose };
+  assert.deepEqual(captured.map((tool) => tool.name), ["capability_hub_read", "capability_hub"]);
+  if (!config.textRecovery) assert.equal(streamListener, undefined);
+  return { definition: captured[0]!, mutation: captured[1]!, streamListener, dispose };
 }
 
 async function collect(stream: AsyncIterable<Record<string, unknown>>): Promise<Record<string, unknown>[]> {
@@ -99,11 +100,11 @@ test("compiled dsh plugin imports nothing from @deepseek-ai at runtime", async (
 test("dsh tool action enum matches the MCP wire shape", async () => {
   const { definition, dispose } = await applyWithEmptyCatalog();
   try {
-    assert.equal(definition.name, "capability_hub");
+    assert.equal(definition.name, "capability_hub_read");
     assert.match(definition.description, /Search and inspect a compact catalog/);
     assert.deepEqual(
       [...(definition.parameters.properties?.action?.enum ?? [])],
-      [...hubInputShape.action.options],
+      [...readInputSchema.shape.action.options],
     );
   } finally {
     await dispose();
@@ -161,7 +162,7 @@ test("dsh tool rejects an unknown action with the actions it takes", async () =>
   try {
     await assert.rejects(
       definition.execute({ action: "list_tools" }, { signal: signal() } as ToolRunContext),
-      (error: Error) => /Invalid capability_hub arguments/.test(error.message) && /"tools"/.test(error.message),
+      (error: Error) => /Invalid capability_hub_read arguments/.test(error.message) && /"tools"/.test(error.message),
     );
   } finally {
     await dispose();
@@ -182,7 +183,8 @@ test("dsh tool keeps the length limits the schema no longer advertises", async (
 });
 
 test("dsh plugin recovers a written hub call only in requests that offer the hub", async () => {
-  const { streamListener, dispose } = await applyWithEmptyCatalog();
+  const { streamListener, dispose } = await applyWithEmptyCatalog({ textRecovery: true });
+  assert.ok(streamListener);
   const written = "<tool_call>\n<function=mcp__capability_hub>\n<parameter=action>\nstatus\n</parameter>\n</function>\n</tool_call>";
   const model = (): AsyncIterable<Record<string, unknown>> =>
     chunks(
@@ -191,13 +193,13 @@ test("dsh plugin recovers a written hub call only in requests that offer the hub
       { type: "finish", reason: { kind: "stop" } },
     );
   try {
-    const withHub = await collect(streamListener({ tools: [{ name: "capability_hub" }] }, model));
+    const withHub = await collect(streamListener({ tools: [{ name: "capability_hub_read" }] }, model));
     const [text, call] = withHub.filter((chunk) => chunk.type === "block-end").map((chunk) => chunk.block) as {
       type: string;
       [key: string]: unknown;
     }[];
     assert.deepEqual(text, { type: "text", text: "" });
-    assert.equal(call?.name, "capability_hub");
+    assert.equal(call?.name, "capability_hub_read");
     assert.equal(call?.arguments, '{"action":"status"}');
     const withoutHub = await collect(streamListener({ tools: [{ name: "pwsh" }] }, model));
     assert.deepEqual(withoutHub, await collect(model()));
@@ -206,11 +208,19 @@ test("dsh plugin recovers a written hub call only in requests that offer the hub
   }
 });
 
-test("dsh tool surfaces hub failures as thrown errors", async () => {
-  const { definition, dispose } = await applyWithEmptyCatalog();
+test("dsh routes actions to separate tools and surfaces hub failures", async () => {
+  const { definition, mutation, dispose } = await applyWithEmptyCatalog();
   try {
     await assert.rejects(
-      definition.execute({ action: "call" }, { signal: signal() } as ToolRunContext),
+      definition.execute({ action: "disable" }, { signal: signal() } as ToolRunContext),
+      /Invalid capability_hub_read arguments/,
+    );
+    await assert.rejects(
+      mutation.execute({ action: "search" }, { signal: signal() } as ToolRunContext),
+      /Invalid capability_hub arguments/,
+    );
+    await assert.rejects(
+      mutation.execute({ action: "call" }, { signal: signal() } as ToolRunContext),
       /requires name/,
     );
   } finally {

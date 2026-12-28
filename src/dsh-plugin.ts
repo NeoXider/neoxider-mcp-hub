@@ -4,9 +4,9 @@ import type { Context } from "@deepseek-ai/cordis";
 import type { ToolRunContext } from "@deepseek-ai/dsh-tools";
 import { z } from "zod";
 import { CatalogRepository } from "./catalog.js";
-import { describeHub } from "./description.js";
+import { ACTION_DESCRIPTION, describeHub } from "./description.js";
 import { CapabilityHub } from "./manager.js";
-import { hubInputShape } from "./schema.js";
+import { actionInputSchema, readInputSchema } from "./schema.js";
 import type { ParameterTypes, StreamChunk } from "./text-call-recovery.js";
 import { HUB_TOOL, recoverTextCalls } from "./text-call-recovery.js";
 import type { HubWireInput } from "./wire.js";
@@ -23,6 +23,7 @@ export const inject = ["tools"];
 // instead, the form dsh-mcp-client registers, and cordis validates this Config through
 // the Standard Schema interface that zod implements.
 export const Config = z.object({
+  textRecovery: z.boolean().optional(),
   catalogPath: z.string().optional(),
   stateDir: z.string().optional(),
   pageChars: z.number().int().nonnegative().optional(),
@@ -31,6 +32,7 @@ export const Config = z.object({
 });
 
 export interface CapabilityHubPluginConfig {
+  textRecovery?: boolean;
   catalogPath?: string;
   stateDir?: string;
   pageChars?: number;
@@ -42,18 +44,16 @@ export interface CapabilityHubPluginConfig {
 // above one child round trip instead of beside it.
 const TOOL_TIMEOUT_MS = 300_000;
 
-const inputSchema = z.object(hubInputShape);
-
 // Projected the way the MCP SDK projects it, so the stdio server and this plugin put the
-// same parameters in the prompt and a model moved between the two routes sees one tool.
+// same parameters in the prompt and a model moved between the two routes sees the same tools.
 // Only the SDK's `$schema` marker is left out: Harness checks tool schemas against a
 // keyword subset that does not include it.
-function projectParameters(): Record<string, unknown> {
+function projectParameters(inputSchema: z.ZodObject): Record<string, unknown> {
   const { $schema: _marker, ...schema } = z.toJSONSchema(inputSchema, { target: "draft-7", io: "input" });
   return schema;
 }
 
-export const toolParameters = projectParameters();
+export const toolParameters = projectParameters(readInputSchema);
 
 const parameterTypes: ParameterTypes = Object.fromEntries(
   Object.entries((toolParameters.properties ?? {}) as Record<string, { type?: string }>).map(([key, schema]) => [
@@ -105,16 +105,19 @@ export async function apply(
   const registry = (ctx as unknown as { tools: ToolRegistry }).tools;
   // Global, so subagents' model calls are covered too. A request that does not offer the
   // hub tool is left alone: a call recovered there would name a tool that agent lacks.
-  (ctx as unknown as EventContext).on(
+  if (config.textRecovery === true) (ctx as unknown as EventContext).on(
     "llm/stream",
     (request, next) =>
       request.tools?.some((tool) => tool.name === HUB_TOOL) ? recoverTextCalls(next(), parameterTypes) : next(),
     { global: true },
   );
-  registry.register({
-    name: HUB_TOOL,
-    description: describeHub(repository),
-    parameters: toolParameters,
+  for (const [toolName, description, inputSchema] of [
+    [HUB_TOOL, describeHub(repository), readInputSchema],
+    ["capability_hub", ACTION_DESCRIPTION, actionInputSchema],
+  ] as const) registry.register({
+    name: toolName,
+    description,
+    parameters: projectParameters(inputSchema),
     output: {
       schema: outputSchema,
       render: (_args: unknown, value: unknown) => [{ type: "text", text: (value as { text: string }).text }],
@@ -125,7 +128,7 @@ export async function apply(
       // that does not constrain decoding passes on whatever the model wrote, so the
       // check the MCP SDK makes on the stdio route is made here.
       const parsed = inputSchema.safeParse(args ?? {});
-      if (!parsed.success) throw new Error(`Invalid capability_hub arguments:\n${z.prettifyError(parsed.error)}`);
+      if (!parsed.success) throw new Error(`Invalid ${toolName} arguments:\n${z.prettifyError(parsed.error)}`);
       const outcome = await hub.execute(decodeWireInput(parsed.data as HubWireInput), exec.signal);
       const text = resultText(outcome);
       if (outcome.isError === true) {

@@ -25,3 +25,8 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm test
       - run: pnpm audit --prod
+      - name: Check published context measurements
+        if: runner.os == 'Linux'
+        run: |
+          node bench/measure.mjs --write-readme --write-results
+          git diff --exit-code -- README.md bench/results.json

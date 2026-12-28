@@ -1,3 +1,4 @@
+import { readInputSchema } from "./schema.js";
 import { randomUUID } from "node:crypto";
 
 // A local server such as Strata or llama-server turns a model's `<tool_call>` text into a
@@ -8,7 +9,7 @@ import { randomUUID } from "node:crypto";
 // module recovers exactly those calls inside a DeepSeek Harness model stream; it adds no
 // alias tool, so nothing grows in the prompt.
 
-export const HUB_TOOL = "capability_hub";
+export const HUB_TOOL = "capability_hub_read";
 
 export interface RecoveredCall {
   name: string;
@@ -32,7 +33,11 @@ export type ParameterTypes = Readonly<Record<string, string | undefined>>;
 /** Whether a written function name is one of the spellings a model uses for the hub tool. */
 export function isHubToolName(name: string): boolean {
   const segments = name.trim().toLowerCase().replace(/-/g, "_").split("__");
-  return segments.includes(HUB_TOOL);
+  return segments.some((segment) => segment === HUB_TOOL || segment === "capability_hub");
+}
+
+export function isRecoverableRead(call: RecoveredCall): boolean {
+  return isHubToolName(call.name) && readInputSchema.safeParse(call.arguments).success;
 }
 
 // Qwen's XML call format puts every value on its own lines, so one newline on each side
@@ -121,7 +126,7 @@ export function parseTrailingCalls(
 /**
  * Pass a model stream through, and when it ends with no structured tool call and its
  * last text block ends in written calls to the hub, replace that text with the prose
- * before them and emit the calls as real `capability_hub` tool-call blocks.
+ * before them and emit the calls as real `capability_hub_read` tool-call blocks.
  *
  * Text block ends are held back until the stream finishes, because a block's end fixes
  * its final text; the deltas still stream live. The provider's replay state describes
@@ -183,7 +188,7 @@ export async function* recoverTextCalls(
       (kind === "stop" || kind === "tool-calls") && lastText !== undefined
         ? parseTrailingCalls(texts.get(lastText) ?? "", types)
         : undefined;
-    if (!recovered || !recovered.calls.every((call) => isHubToolName(call.name))) {
+    if (!recovered || !recovered.calls.every(isRecoverableRead)) {
       yield* release();
       yield chunk;
       continue;

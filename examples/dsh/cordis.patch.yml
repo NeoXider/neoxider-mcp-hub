@@ -1,5 +1,5 @@
 # Add this row to the top-level array in ~/.dsh/profiles/web/cordis.patch.yml.
-# DeepSeek Harness sees one stable MCP tool: mcp__capability_hub__capability_hub.
+# The tools are mcp__capability_hub__capability_hub_read and mcp__capability_hub__capability_hub.
 - insert:
     - id: mcp-capability-hub
       name: '@deepseek-ai/dsh-mcp-client'
@@ -9,6 +9,8 @@
         command: node
         args:
           - C:/path/to/neoxider-mcp-hub/dist/src/server.js
+          - --client
+          - dsh
           - --catalog
           - C:/path/to/neoxider-mcp-hub/data/catalog.json
           - --state

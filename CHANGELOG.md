@@ -5,6 +5,20 @@ All notable changes to NeoXider MCP Hub are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.0] - 2026-12-28
+
+### Migration
+
+- Use `neoxider-mcp-hub` in place of `mcp-hub`. Route discovery through `capability_hub_read` and changes through `capability_hub`. Enable a server before listing its tools.
+- Review and sign custom entries with the admin CLI. Existing `trusted: true` flags alone no longer grant execution. Use absolute executables or the current Node runtime.
+- Set an explicit `toolPolicy` for unattended workflows. Unlisted calls require interactive confirmation and are refused when it is unavailable. Define permitted configuration values with `configValues`.
+- Text recovery is off by default and limited to read operations. Supply a client ID to see filtered entries.
+
+### Changes
+
+- Added approval checks for entry contents, local files and optional tool inventories, serialized state writes, strict catalog validation and a local decision log.
+- Added timeout and idle controls, progress forwarding, resources and prompts. Updated the Web Search Neo proposal and pinned installation instructions.
+
 ## [0.13.1] - 2026-11-16
 
 ### Fixed

@@ -13,7 +13,9 @@ export interface CapabilityBase {
   tags?: string[];
   trusted: boolean;
   source?: string;
+  /** Legacy alias for declaredPermissions. Neither field enforces a sandbox. */
   permissions?: string[];
+  declaredPermissions?: string[];
   clients?: string[];
   excludeClients?: string[];
 }
@@ -42,6 +44,10 @@ export interface McpCapabilityEntry extends CapabilityBase {
   kind: "mcp";
   transport: StdioTransportDefinition | HttpTransportDefinition;
   configurable?: string[];
+  configValues?: Record<string, string[]>;
+  toolPolicy?: Record<string, "allow" | "ask" | "deny">;
+  timeoutMs?: number;
+  idleTimeoutMs?: number;
 }
 
 export interface SkillCapabilityEntry extends CapabilityBase {
@@ -65,6 +71,10 @@ export interface HubInput {
     | "disable"
     | "tools"
     | "call"
+    | "resources"
+    | "resource.read"
+    | "prompts"
+    | "prompt.get"
     | "skill.load"
     | "propose"
     | "proposals"

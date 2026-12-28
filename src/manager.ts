@@ -1,13 +1,11 @@
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import {
-  StdioClientTransport,
-  getDefaultEnvironment,
-} from "@modelcontextprotocol/sdk/client/stdio.js";
+import { ManagedStdio, LiveMcp, collectTools, requestOptions } from "./runtime.js";
+import { authorize, checkConfig, policyFor, type ExecutionContext } from "./policy.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ToolListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
-import type { CallToolResult, Tool } from "@modelcontextprotocol/sdk/types.js";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { CatalogRepository } from "./catalog.js";
 import type {
@@ -18,13 +16,6 @@ import type {
   SkillCapabilityEntry,
 } from "./types.js";
 
-interface LiveMcp {
-  readonly entry: McpCapabilityEntry;
-  readonly client: Client;
-  tools: Tool[];
-}
-
-const SECRET_KEY_PATTERN = /(secret|token|password|passwd|api[-_.]?key|credential|private[-_.]?key)/i;
 const MAX_SKILL_BYTES = 256 * 1024;
 const MAX_SEARCH_RESULTS = 50;
 const MAX_TOOL_RESULTS = 60;
@@ -48,21 +39,10 @@ export const DEFAULT_PAGE_CHARS = 7_500;
 // without limit: the oldest result is dropped first.
 const MAX_PAGED_RESULTS = 32;
 const MAX_SUGGESTIONS = 8;
-// Setting any of these makes the child interpreter load code before the server's own
-// entry point runs, so a value reaching one of them is arbitrary code execution — no
-// matter how innocuous the catalog key that produced it looks.
 // Only these mean the pipe to the child is gone. Anything else — a tool that returned an
 // error, a schema mismatch, a local stringify blowing the stack — leaves the child alive.
 const TRANSPORT_FAILURE = /connection closed|EPIPE|ECONNRESET|ECONNREFUSED|terminated|socket hang up|write after end/i;
 
-// JSON-RPC "Method not found". Matched on the code where the SDK exposes one and on the
-// message otherwise, because the error crosses a transport boundary and not every server
-// preserves the typed shape.
-function isMethodNotFound(error: unknown): boolean {
-  const code = (error as { code?: unknown } | null)?.code;
-  if (code === -32601) return true;
-  return /-32601|method not found/i.test(error instanceof Error ? error.message : String(error));
-}
 const LOADER_ENV = /^(NODE_OPTIONS|NODE_REPL_EXTERNAL_MODULE|LD_PRELOAD|LD_AUDIT|LD_LIBRARY_PATH|DYLD_[A-Z_]+|PYTHONSTARTUP|PYTHONPATH|PERL5OPT|PERL5LIB|RUBYOPT|BASH_ENV|ENV|GIT_SSH|GIT_SSH_COMMAND|GIT_EXTERNAL_DIFF)$/i;
 
 function asStructured(value: JsonValue): Record<string, unknown> {
@@ -111,17 +91,6 @@ function publicEntry(entry: CapabilityEntry, enabled: boolean): Record<string, J
 
 function environmentStatus(names: readonly string[]): Record<string, JsonValue> {
   return Object.fromEntries(names.map((name) => [name, typeof process.env[name] === "string"]));
-}
-
-function scalarConfig(config: Record<string, JsonValue>): Record<string, string> {
-  return Object.fromEntries(
-    Object.entries(config).map(([key, value]) => {
-      if (typeof value !== "string" && typeof value !== "number" && typeof value !== "boolean") {
-        throw new Error(`Configuration key "${key}" must be a string, number, or boolean`);
-      }
-      return [key, String(value)];
-    }),
-  );
 }
 
 interface PagedResult {
@@ -209,6 +178,7 @@ export class CapabilityHub {
   readonly pageChars: number;
   readonly #live = new Map<string, LiveMcp>();
   readonly #starting = new Map<string, Promise<JsonValue>>();
+  readonly #authorizing = new Map<string, Set<AbortController>>();
   readonly #paged = new Map<string, PagedResult>();
   #pageSequence = 0;
 
@@ -220,7 +190,8 @@ export class CapabilityHub {
     this.pageChars = pageChars === 0 ? 0 : Math.max(pageChars, 1_000);
   }
 
-  async execute(input: HubInput, signal: AbortSignal): Promise<CallToolResult> {
+  async execute(input: HubInput, signal: AbortSignal, context: ExecutionContext = {}): Promise<CallToolResult> {
+    signal.throwIfAborted();
     switch (input.action) {
       case "search":
         return this.search(input);
@@ -232,13 +203,23 @@ export class CapabilityHub {
         return await this.configure(requireName(input), input.config ?? {});
       case "enable":
         if (input.config) await this.configure(requireName(input), input.config);
-        return jsonResult(await this.enable(requireName(input)));
+        return jsonResult(await this.enable(requireName(input), signal));
       case "disable":
         return jsonResult(await this.disable(requireName(input)));
       case "tools":
         return await this.tools(requireName(input), input.includeSchema ?? false, input.query);
       case "call":
-        return await this.call(requireName(input), input.tool, input.arguments ?? {}, signal);
+        try {
+          return await this.call(requireName(input), input.tool, input.arguments ?? {}, signal, context);
+        } catch (error) {
+          if (signal.aborted && error === signal.reason) throw new Error(`Call was cancelled (${String(error)})`);
+          throw error;
+        }
+      case "resources":
+      case "resource.read":
+      case "prompts":
+      case "prompt.get":
+        return await this.proxy(input, signal, context);
       case "skill.load":
         return await this.loadSkill(requireName(input));
       case "propose":
@@ -267,7 +248,7 @@ export class CapabilityHub {
     const base = {
       ...publicEntry(entry, this.#live.has(name)),
       source: entry.source ?? "local catalog",
-      permissions: entry.permissions ?? [],
+      declaredPermissions: entry.declaredPermissions ?? entry.permissions ?? [],
     };
     if (entry.kind === "skill") {
       return jsonResult({ ...base, loadWith: { action: "skill.load", name } });
@@ -278,6 +259,9 @@ export class CapabilityHub {
       ...base,
       transport: transport.type,
       configurable: entry.configurable ?? [],
+      configValues: entry.configValues ?? {},
+      toolPolicy: entry.toolPolicy ?? {},
+      defaultPolicy: "ask",
       configuredKeys: Object.keys(configured),
       requiredEnvironment:
         transport.type === "stdio"
@@ -294,63 +278,79 @@ export class CapabilityHub {
         tools: live.tools.length,
       })),
       catalogEntries: this.repository.all().length,
-      tokenMode: "single-proxy-tool",
+      tokenMode: "split-proxy-tools",
     });
   }
 
   async configure(name: string, config: Record<string, JsonValue>): Promise<CallToolResult> {
     const entry = this.requireMcp(name);
-    if (this.#live.has(name)) throw new Error(`Disable "${name}" before changing its configuration`);
-    const allowed = new Set(entry.configurable ?? []);
-    for (const key of Object.keys(config)) {
-      if (!allowed.has(key)) throw new Error(`Configuration key "${key}" is not allowed for "${name}"`);
-      if (SECRET_KEY_PATTERN.test(key)) {
-        throw new Error(`Secret-like configuration key "${key}" is forbidden; use environment references`);
-      }
-    }
-    scalarConfig(config);
+    await this.repository.verifyTrust(entry);
+    if (this.#live.has(name) || this.#starting.has(name)) throw new Error(`Disable "${name}" before changing its configuration`);
+    checkConfig(entry, config);
     await this.repository.setConfig(name, config);
     return jsonResult({ configured: name, keys: Object.keys(config) });
   }
 
-  // `tools` and `call` both enable on demand, so two model calls arriving together on
-  // a cold capability used to pass the liveness check at the same time, spawn a child
-  // process each, and leave every process but the last untracked — invisible to
-  // `status` and not reaped by `close()`. Concurrent callers now share one attempt.
-  async enable(name: string): Promise<JsonValue> {
+  // Share one cold start even when several calls arrive at the same time.
+  async enable(name: string, signal = new AbortController().signal): Promise<JsonValue> {
+    signal.throwIfAborted();
     const existing = this.#live.get(name);
-    if (existing) return { enabled: name, alreadyEnabled: true, tools: existing.tools.length };
+    if (existing) {
+      await this.checkLive(existing);
+      existing.idle();
+      return { enabled: name, alreadyEnabled: true, tools: existing.tools.length };
+    }
     const pending = this.#starting.get(name);
     if (pending) return await pending;
-    const attempt = this.startMcp(name).finally(() => this.#starting.delete(name));
+    const attempt = this.startMcp(name, signal).finally(() => this.#starting.delete(name));
     this.#starting.set(name, attempt);
     return await attempt;
   }
 
-  private async startMcp(name: string): Promise<JsonValue> {
+  private async startMcp(name: string, signal: AbortSignal): Promise<JsonValue> {
     const entry = this.requireMcp(name);
     if (!entry.trusted) {
       throw new Error(`Capability "${name}" is untrusted. Submit a proposal and approve it outside the MCP first`);
     }
+    await this.repository.verifyTrust(entry);
     const config = this.repository.configFor(name);
-    scalarConfig(config);
+    checkConfig(entry, config);
     const client = new Client({ name: "capability-hub", version: "0.1.0" });
-    const live: LiveMcp = { entry, client, tools: [] };
+    const live = new LiveMcp(entry, client, JSON.stringify(config), () => {
+      if (this.#live.get(name) === live) void this.disable(name);
+    });
+    client.onclose = () => {
+      live.disconnected = true;
+      live.cancelIdle();
+      if (this.#live.get(name) === live) this.#live.delete(name);
+    };
+    const refresh = (requestSignal: AbortSignal) => live.inventory.refresh(async () => {
+      const tools = await collectTools(client, entry, requestSignal);
+      await this.repository.verifyTools(entry, tools);
+      return tools;
+    });
     client.setNotificationHandler(ToolListChangedNotificationSchema, async () => {
-      try {
-        live.tools = await this.collectTools(client);
-        process.stderr.write(`[capability-hub] ${name}: tool catalog refreshed (${live.tools.length})\n`);
-      } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error);
-        process.stderr.write(`[capability-hub] ${name}: tool catalog refresh failed, keeping the previous list (${detail})\n`);
-      }
+      live.inventory.invalidate();
+      if (this.#live.get(name) !== live) return;
+      await live.use(async () => {
+        try {
+          await refresh(new AbortController().signal);
+        } catch {
+          process.stderr.write(`[capability-hub] ${name}: tool refresh failed verification, disabling server\n`);
+          if (this.#live.get(name) === live) await this.disable(name);
+        }
+      });
     });
 
-    const transport = this.createTransport(entry, config) as unknown as Transport;
+    const transport = await this.createTransport(entry, config) as unknown as Transport;
     try {
-      await client.connect(transport);
-      live.tools = await this.collectTools(client);
+      signal.throwIfAborted();
+      await client.connect(transport, requestOptions(entry, signal));
+      do { await refresh(signal); } while (live.inventory.stale);
+      signal.throwIfAborted();
+      if (live.disconnected || !this.current(live)) throw new Error(`MCP "${name}" stopped or changed during startup`);
       this.#live.set(name, live);
+      live.idle();
       // Returning the whole tool list here made the documented workflow pay for the
       // same list twice, since the next step is "tools". Report the count instead.
       return {
@@ -365,6 +365,9 @@ export class CapabilityHub {
   }
 
   async disable(name: string): Promise<JsonValue> {
+    for (const controller of this.#authorizing.get(name) ?? []) {
+      controller.abort(new Error(`MCP "${name}" was disabled during authorization`));
+    }
     // A start still in flight has not reached the live map yet, so reporting
     // wasEnabled:false here told the model nothing needed stopping while the child went
     // on to start and stay running.
@@ -375,14 +378,39 @@ export class CapabilityHub {
     this.#live.delete(name);
     // The entry is already gone from the live map, so a child that dies while closing must
     // not turn a successful stop into an error the model then tries to retry.
-    await live.client.close().catch(() => undefined);
+    await live.close();
     return { disabled: name, wasEnabled: true };
   }
 
-  async tools(name: string, includeSchema: boolean, query?: string): Promise<CallToolResult> {
-    if (!this.#live.has(name)) await this.enable(name);
+  private current(live: LiveMcp): boolean {
+    const { name } = live.entry;
+    return JSON.stringify(this.repository.get(name)) === JSON.stringify(live.entry)
+      && JSON.stringify(this.repository.configFor(name)) === live.config;
+  }
+
+  private async checkLive(live: LiveMcp, stopOnFailure = true): Promise<void> {
+    const { name } = live.entry;
+    try {
+      do {
+        await live.inventory.ready();
+        await this.repository.verifyTools(live.entry, live.tools);
+      } while (live.inventory.stale);
+      if (!this.current(live) || this.#live.get(name) !== live) throw new Error(`MCP "${name}" changed or stopped`);
+    } catch (error) {
+      if (stopOnFailure && this.#live.get(name) === live) await this.disable(name);
+      throw error;
+    }
+  }
+
+  private requireLive(name: string): LiveMcp {
     const live = this.#live.get(name);
-    if (!live) throw new Error(`Failed to enable "${name}"`);
+    if (!live) throw new Error(`MCP "${name}" is disabled; call action "enable" first`);
+    return live;
+  }
+
+  async tools(name: string, includeSchema: boolean, query?: string): Promise<CallToolResult> {
+    const live = this.requireLive(name);
+    await this.checkLive(live, false);
     // A server with a hundred tools would otherwise dump all of them into context.
     // The query narrows the list first, and the cap bounds the worst case.
     const { matched, partial } = matchTools(live.tools, query);
@@ -409,6 +437,7 @@ export class CapabilityHub {
       server: name,
       tools: limited.map((tool) => ({
         name: tool.name,
+        policy: policyFor(live.entry, tool.name),
         description: truncate(tool.description ?? ""),
         ...(includeSchema ? { inputSchema: tool.inputSchema as JsonValue } : {}),
       })),
@@ -420,16 +449,81 @@ export class CapabilityHub {
     });
   }
 
+  private async proxy(input: HubInput, signal: AbortSignal, context: ExecutionContext): Promise<CallToolResult> {
+    const name = requireName(input);
+    const live = this.requireLive(name);
+    const { action, tool, cursor } = input;
+    const values = structuredClone(input.arguments ?? {});
+    return await live.use(async () => {
+      if (action === "prompt.get" || action === "resource.read") {
+        if (!tool) throw new Error(`Action "${action}" requires tool`);
+        await this.checkLive(live);
+        await authorize(this.repository, live.entry, "@" + action, { tool, arguments: values }, context, signal);
+      }
+      await this.checkLive(live);
+      signal.throwIfAborted();
+      const options = requestOptions(live.entry, signal, context);
+      const params = cursor ? { cursor } : {};
+      let result;
+      switch (action) {
+        case "prompts": result = await live.client.listPrompts(params, options); break;
+        case "resources": result = await live.client.listResources(params, options); break;
+        case "resource.read": result = await live.client.readResource({ uri: tool! }, options); break;
+        case "prompt.get": {
+          if (Object.values(values).some((v) => typeof v !== "string")) throw new Error("Prompt arguments must be strings");
+          result = await live.client.getPrompt({ name: tool!, arguments: values as Record<string, string> }, options);
+          break;
+        }
+        default: throw new Error("Invalid proxy action");
+      }
+      return this.pageResult(this.capResult(textResult(JSON.stringify(result))));
+    });
+  }
+
   async call(
     name: string,
     toolName: string | undefined,
     args: Record<string, JsonValue>,
     signal: AbortSignal,
+    context: ExecutionContext = {},
   ): Promise<CallToolResult> {
     if (!toolName) throw new Error('Action "call" requires tool');
-    if (!this.#live.has(name)) await this.enable(name);
-    const live = this.#live.get(name);
-    if (!live) throw new Error(`Failed to enable "${name}"`);
+    if (toolName === "@resource.read" || toolName === "@prompt.get") throw new Error("Reserved tool policy key");
+    const entry = this.requireMcp(name);
+    const requested = structuredClone(args);
+    const previous = this.#live.get(name);
+    const pending = this.#authorizing.get(name) ?? new Set<AbortController>();
+    const gate = new AbortController();
+    pending.add(gate);
+    this.#authorizing.set(name, pending);
+    try {
+      const approve = async () => {
+        if (previous) await this.checkLive(previous);
+        else await this.repository.verifyTrust(entry);
+        await authorize(this.repository, entry, toolName, requested, context, AbortSignal.any([signal, gate.signal]));
+      };
+      if (previous) await previous.use(approve);
+      else await approve();
+      gate.signal.throwIfAborted();
+    } finally {
+      pending.delete(gate);
+      if (!pending.size) this.#authorizing.delete(name);
+    }
+    if (entry !== this.repository.get(name)) throw new Error("Catalog reloaded during authorization");
+    if (!this.#live.has(name)) await this.enable(name, signal);
+    const live = this.requireLive(name);
+    return await live.use(async () => {
+      await this.checkLive(live);
+      if (entry !== this.repository.get(name)) throw new Error("Catalog reloaded during authorization");
+      signal.throwIfAborted();
+      return await this.invoke(live, toolName, requested, signal, context);
+    });
+  }
+
+  private async invoke(live: LiveMcp, toolName: string, args: Record<string, JsonValue>, signal: AbortSignal,
+    context: ExecutionContext): Promise<CallToolResult> {
+    const { name } = live.entry;
+    if (live.inventory.stale) throw new Error("Tool inventory changed before dispatch");
     if (!live.tools.some((tool) => tool.name === toolName)) {
       // Listing the near misses saves the model a "tools" round trip for the common case
       // of a slightly wrong name (web_fetch for web_action, a missing prefix, a typo).
@@ -441,7 +535,7 @@ export class CapabilityHub {
     }
     let result;
     try {
-      result = await live.client.callTool({ name: toolName, arguments: args }, undefined, { signal });
+      result = await live.client.callTool({ name: toolName, arguments: args }, undefined, requestOptions(live.entry, signal, context));
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       // Not every failure means the child died, and tearing a healthy server down on a
@@ -457,8 +551,8 @@ export class CapabilityHub {
         // still usable, and the model should see the real reason rather than a restart.
         throw new Error(`MCP "${name}" rejected "${toolName}": ${detail}`);
       }
-      this.#live.delete(name);
-      await live.client.close().catch(() => undefined);
+      if (this.#live.get(name) === live) this.#live.delete(name);
+      await live.close();
       throw new Error(`MCP "${name}" stopped responding during "${toolName}" (${detail}); call action "enable" to restart it`);
     }
     if (!("content" in result) || !Array.isArray(result.content)) {
@@ -492,9 +586,13 @@ export class CapabilityHub {
     return {
       ...(result.isError === undefined ? {} : { isError: result.isError }),
       content: [{ type: "text", text: first }, ...others],
-      // OpenCode renders structuredContent only. Without `text` here every paged result
-      // reached it as a bare cursor, with the page itself missing.
-      structuredContent: { paged: true, cursor: `${id}:2`, pages: pages.length, totalChars: text.length, text: first },
+      structuredContent: {
+        ...(result.structuredContent?.truncated === true ? {
+          truncated: true, limitChars: MAX_CALL_RESULT_CHARS,
+          ...(result.structuredContent.structuredContentOmitted === true ? { structuredContentOmitted: true } : {}),
+        } : {}),
+        paged: true, cursor: `${id}:2`, pages: pages.length, totalChars: text.length,
+        ...(this.repository.clientId === "opencode" ? { text: first } : {}) },
     };
   }
 
@@ -503,9 +601,9 @@ export class CapabilityHub {
     if (!paged) throw new Error(`Unknown result "${id}"`);
     const body = paged.pages[number - 1] ?? "";
     const footer = number < paged.pages.length
-      ? `[capability_hub: page ${String(number)} of ${String(paged.pages.length)}, ${String(paged.totalChars)} chars in all. ` +
+      ? `[capability_hub_read: page ${String(number)} of ${String(paged.pages.length)}, ${String(paged.totalChars)} chars in all. ` +
         `Next page: {"action":"page","cursor":"${id}:${String(number + 1)}"}]`
-      : `[capability_hub: page ${String(number)} of ${String(paged.pages.length)}, the last one.]`;
+      : `[capability_hub_read: page ${String(number)} of ${String(paged.pages.length)}, the last one.]`;
     // Always exactly one separator, so the page text is everything before the last line.
     return `${body}\n${footer}`;
   }
@@ -531,7 +629,7 @@ export class CapabilityHub {
       page: number,
       pages: paged.pages.length,
       totalChars: paged.totalChars,
-      text: pageText,
+      ...(this.repository.clientId === "opencode" ? { text: pageText } : {}),
     });
   }
 
@@ -555,11 +653,16 @@ export class CapabilityHub {
       truncated = true;
       return { ...part, text };
     });
-    if (!truncated) return result;
+    const oversized = result.structuredContent !== undefined
+      && JSON.stringify(result.structuredContent).length > MAX_CALL_RESULT_CHARS;
+    if (!truncated && !oversized) return result;
     return {
       ...result,
       content,
-      structuredContent: { ...(result.structuredContent ?? {}), truncated: true, limitChars: MAX_CALL_RESULT_CHARS },
+      structuredContent: {
+        ...(oversized ? { structuredContentOmitted: true } : result.structuredContent ?? {}),
+        truncated: true, limitChars: MAX_CALL_RESULT_CHARS,
+      },
     };
   }
 
@@ -573,17 +676,17 @@ export class CapabilityHub {
     if (size > MAX_SKILL_BYTES) {
       throw new Error(`Skill "${name}" exceeds the ${MAX_SKILL_BYTES}-byte safety limit`);
     }
-    const content = await readFile(skillPath, "utf8");
+    const bytes = await readFile(skillPath);
+    await this.repository.verifySkillContent(entry, bytes);
+    const content = bytes.toString("utf8");
     // Skills name their own files by relative path (references/x.md, scripts/run.py), and
     // only SKILL.md travels through the hub. The directory lets a model that can read
     // files open those itself instead of guessing where the skill lives.
     const directory = path.dirname(skillPath);
     return textResult(
       `<skill_content name="${entry.name}">\nBase directory for this skill: ${directory}\n<skill_instructions>\n${content}\n</skill_instructions>\n</skill_content>`,
-      // Clients differ in what they surface: DSH renders content.text, while OpenCode reads
-      // structuredContent only. Without the body here a skill arrives as a 64-character
-      // metadata stub. The duplication costs tokens only on an explicit skill.load.
-      { name: entry.name, source: entry.source ?? skillPath, directory, instructions: content },
+      { name: entry.name, source: entry.source ?? skillPath, directory,
+        ...(this.repository.clientId === "opencode" ? { instructions: content } : {}) },
     );
   }
 
@@ -593,7 +696,7 @@ export class CapabilityHub {
     return jsonResult({
       proposal: proposal as unknown as JsonValue,
       executable: false,
-      nextStep: `A human must review and run capability-hub-admin approve ${proposal.id} --catalog "${this.repository.catalogPath}" --state "${this.repository.stateDir}" --yes`,
+      nextStep: `A human must review and run capability-hub-admin approve ${proposal.id} --catalog "${this.repository.catalogPath}" --state "${this.repository.stateDir}" to review, then confirm with --yes --expect <digest>`,
     });
   }
 
@@ -619,23 +722,32 @@ export class CapabilityHub {
   // compromised server. That did nothing while it was running: the live map held its own
   // reference to the old entry, so the revoked capability kept answering calls.
   async reloadCatalog(): Promise<CallToolResult> {
-    await this.repository.load();
+    const before = new Map(this.repository.all().map((entry) => [entry.name, JSON.stringify(entry)]));
+    try {
+      await this.repository.load();
+    } catch (error) {
+      await this.close();
+      throw error;
+    }
     const stopped: string[] = [];
     for (const [name, live] of [...this.#live]) {
-      const fresh = this.repository.get(name);
-      const revoked = !fresh
-        || fresh.kind !== "mcp"
-        || !fresh.trusted
-        || JSON.stringify(fresh.transport) !== JSON.stringify(live.entry.transport);
-      if (revoked) {
+      if (!this.current(live)) {
         stopped.push(name);
         await this.disable(name);
       }
     }
-    return jsonResult({ reloaded: true, entries: this.repository.all().length, stopped });
+    const names = this.repository.all().map((entry) => entry.name);
+    const changed = names.filter((name) => before.get(name) !== JSON.stringify(this.repository.get(name)));
+    const removed = [...before.keys()].filter((name) => !this.repository.get(name));
+    const untrusted = [...this.repository.trustIssues.keys()].filter((name) => this.repository.get(name));
+    if (changed.length || removed.length || stopped.length) this.#paged.clear();
+    return jsonResult({ reloaded: true, entries: names.length, changed, removed, untrusted, stopped });
   }
 
   async close(): Promise<void> {
+    for (const pending of this.#authorizing.values()) {
+      for (const gate of pending) gate.abort(new Error("Hub closed during authorization"));
+    }
     // A start still in flight would finish after this and leave an untracked child,
     // so settle those first and close whatever they registered.
     await Promise.allSettled([...this.#starting.values()]);
@@ -643,7 +755,7 @@ export class CapabilityHub {
     this.#live.clear();
     this.#starting.clear();
     this.#paged.clear();
-    await Promise.allSettled(clients.map(async (live) => await live.client.close()));
+    await Promise.allSettled(clients.map((live) => live.close()));
   }
 
   private requireEntry(name: string): CapabilityEntry {
@@ -670,25 +782,22 @@ export class CapabilityHub {
     return entry;
   }
 
-  private createTransport(entry: McpCapabilityEntry, config: Record<string, JsonValue>) {
+  private async createTransport(entry: McpCapabilityEntry, config: Record<string, JsonValue>) {
     const transport = entry.transport;
     if (transport.type === "stdio") {
+      for (const key of [...(transport.requiredEnv ?? []), ...Object.keys(transport.env ?? {})]) {
+        if (LOADER_ENV.test(key)) throw new Error(`Environment variable "${key}" can load code into the child`);
+      }
       const missing = (transport.requiredEnv ?? []).filter((name) => !process.env[name]);
       if (missing.length > 0) throw new Error(`Missing required environment variables: ${missing.join(", ")}`);
       const env = {
-        ...getDefaultEnvironment(),
         ...Object.fromEntries((transport.requiredEnv ?? []).map((name) => [name, process.env[name] as string])),
         ...Object.fromEntries(
-          Object.entries(transport.env ?? {}).map(([key, value]) => {
-            if (LOADER_ENV.test(key)) {
-              throw new Error(`Environment variable "${key}" can load code into the child and cannot be set from a catalog entry`);
-            }
-            return [key, this.repository.resolveTemplate(value, config)];
-          }),
+          Object.entries(transport.env ?? {}).map(([key, value]) => [key, this.repository.resolveTemplate(value, config)]),
         ),
       };
-      return new StdioClientTransport({
-        command: this.repository.resolveExecutableTemplate(transport.command),
+      return new ManagedStdio({
+        command: await this.repository.resolveCommand(entry),
         args: (transport.args ?? []).map((value) => this.repository.resolveTemplate(value, config)),
         env,
         ...(transport.cwd
@@ -717,26 +826,5 @@ export class CapabilityHub {
     return new StreamableHTTPClientTransport(resolvedUrl, {
       requestInit: { headers, redirect: "error" },
     });
-  }
-
-  private async collectTools(client: Client): Promise<Tool[]> {
-    const tools: Tool[] = [];
-    let cursor: string | undefined;
-    do {
-      let page;
-      try {
-        page = await client.listTools(cursor ? { cursor } : undefined);
-      } catch (error) {
-        // A server that exposes only prompts or resources never registers a tools/list
-        // handler and answers -32601. That is a legitimate MCP server, not a broken one,
-        // and letting the raw JSON-RPC error escape turned `enable` into an unexplained
-        // failure. Zero tools is the honest answer; `tools` then says why.
-        if (isMethodNotFound(error)) return tools;
-        throw error;
-      }
-      tools.push(...page.tools);
-      cursor = page.nextCursor;
-    } while (cursor);
-    return tools;
   }
 }

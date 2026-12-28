@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { isReadAction } from "./schema.js";
 import { argumentValue } from "./wire.js";
 
 // Fields that can be typed as plain flags, with no JSON in the command line. Windows
@@ -60,13 +61,23 @@ async function main(): Promise<void> {
   const packageDir = path.resolve(moduleDir, "../..");
   const catalog = path.resolve(argumentValue("--catalog") ?? path.join(packageDir, "data", "catalog.json"));
   const state = path.resolve(argumentValue("--state") ?? path.join(packageDir, "data", "state"));
+  const clientId = argumentValue("--client");
+  if (process.argv.includes("--client") && (!clientId || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(clientId))) {
+    throw new Error("--client requires a lowercase client ID such as codex");
+  }
+  const rawTimeout = argumentValue("--timeout-ms");
+  if (process.argv.includes("--timeout-ms") &&
+      (!rawTimeout || !/^[1-9][0-9]*$/.test(rawTimeout) || Number(rawTimeout) > 2_147_483_647)) {
+    throw new Error("--timeout-ms requires an integer from 1 to 2147483647");
+  }
+  const trustDir = process.env.NEOXIDER_HUB_TRUST_DIR;
   const inputFile = argumentValue("--input");
   const inline = argumentValue("--json");
   const flagged = inputFile || inline ? undefined : requestFromFlags();
   if (!inputFile && !inline && !flagged) {
     throw new Error(
       "Usage: capability-hub-client (--action NAME [--query Q] [--name N] [--kind mcp|skill] [--tool T] " +
-        '| --json "{...}" | --input request.json) [--catalog file] [--state dir]',
+        '| --json "{...}" | --input request.json) [--catalog file] [--state dir] [--client id] [--timeout-ms N]',
     );
   }
 
@@ -75,13 +86,19 @@ async function main(): Promise<void> {
   const client = new Client({ name: "capability-hub-smoke-client", version: "0.1.0" });
   const transport = new StdioClientTransport({
     command: process.execPath,
-    args: [path.join(packageDir, "dist", "src", "server.js"), "--catalog", catalog, "--state", state],
+    args: [path.join(packageDir, "dist", "src", "server.js"), "--catalog", catalog, "--state", state,
+      ...(clientId ? ["--client", clientId] : [])],
+    ...(trustDir ? { env: { NEOXIDER_HUB_TRUST_DIR: trustDir } } : {}),
     stderr: "inherit",
   });
 
   try {
     await client.connect(transport);
-    const result = await client.callTool({ name: "capability_hub", arguments: input });
+    const result = await client.callTool(
+      { name: isReadAction(input.action) ? "capability_hub_read" : "capability_hub", arguments: input },
+      undefined,
+      rawTimeout ? { timeout: Number(rawTimeout) } : undefined,
+    );
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
     if (result.isError) process.exitCode = 2;
   } finally {

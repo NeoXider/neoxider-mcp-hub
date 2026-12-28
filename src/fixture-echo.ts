@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { spawn } from "node:child_process";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
@@ -31,9 +32,15 @@ server.registerTool(
   "wait",
   {
     description: "Wait for a bounded delay. Used to verify cancellation and child lifecycle cleanup.",
-    inputSchema: { delayMs: z.number().int().min(1).max(10_000) },
+    inputSchema: { delayMs: z.number().int().min(1).max(120_000) },
   },
   async ({ delayMs }, extra) => {
+    const token = extra._meta?.progressToken;
+    if (token !== undefined) {
+      await extra.sendNotification({ method: "notifications/progress", params: {
+        progressToken: token, progress: 0, total: delayMs, message: "waiting",
+      } });
+    }
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(resolve, delayMs);
       extra.signal.addEventListener(
@@ -74,14 +81,41 @@ server.registerTool(
 // would answer -32601 and collapse into the other case.
 const mode = process.env.CAPABILITY_HUB_FIXTURE_MODE ?? "normal";
 
+if (mode === "runtime") {
+  server.registerTool("environment", { inputSchema: {} }, async () => ({
+    content: [{ type: "text", text: JSON.stringify(Object.keys(process.env)) }],
+  }));
+  server.registerTool("image", { inputSchema: {} }, async () => ({
+    content: [{ type: "image", data: "AQID", mimeType: "image/png" }],
+  }));
+  server.registerTool("crash", { inputSchema: {} }, async () => process.exit(1));
+  server.registerTool("grandchild", { inputSchema: {} }, async () => {
+    const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { windowsHide: true, stdio: "ignore" });
+    return { content: [{ type: "text", text: String(child.pid) }] };
+  });
+  server.registerResource("sample", "test://sample", {}, async (uri) => ({
+    contents: [{ uri: uri.href, text: "resource body" }],
+  }));
+  server.registerPrompt("sample", { argsSchema: { subject: z.string() } }, ({ subject }) => ({
+    messages: [{ role: "user", content: { type: "text", text: subject } }],
+  }));
+}
+
 const silentServer = new McpServer(
   { name: "capability-hub-silent-fixture", version: "0.1.0" },
   { capabilities: { tools: {} } },
 );
-silentServer.server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: [] }));
+silentServer.server.setRequestHandler(ListToolsRequestSchema, ({ params }) => {
+  if (mode !== "pages" && mode !== "loop") return { tools: [] };
+  const last = params?.cursor === "next";
+  return {
+    tools: [{ name: last ? "second" : "first", inputSchema: { type: "object" as const } }],
+    ...(last && mode !== "loop" ? {} : { nextCursor: "next" }),
+  };
+});
 
 const toolessServer = new McpServer({ name: "capability-hub-toolless-fixture", version: "0.1.0" });
 
-const selected = mode === "silent" ? silentServer : mode === "toolless" ? toolessServer : server;
+const selected = ["silent", "pages", "loop"].includes(mode) ? silentServer : mode === "toolless" ? toolessServer : server;
 
 await selected.connect(new StdioServerTransport());

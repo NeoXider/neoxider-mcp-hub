@@ -1,8 +1,7 @@
-# DSH bundle layer for @neoxider/mcp-hub (see package.json "dsh.bundle").
-# Registers the hub as one native model-facing tool, `capability_hub`, running
-# inside the host process: no child process to spawn, no absolute paths to edit.
-# The catalog and state default to this package's data/ directory; override them
-# through the row's Config (catalogPath, stateDir) if you keep them elsewhere.
+# Native DeepSeek Harness bundle. Discovery uses capability_hub_read.
+# Management and child calls use capability_hub. Text recovery is off by default.
 - insert:
     - id: capability-hub
       name: '@neoxider/mcp-hub'
+      config:
+        clientId: dsh

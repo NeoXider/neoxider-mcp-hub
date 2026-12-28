@@ -238,33 +238,35 @@
     "meanTokensPerServer": 1550
   },
   "hub": {
-    "staticTokens": 536,
+    "tools": 2,
+    "instructionsTokens": 0,
+    "staticTokens": 491,
     "discovery": {
       "search": 72,
-      "inspect": 121,
+      "inspect": 143,
       "enable": 22,
-      "tools": 558,
-      "narrowed": 60,
-      "total": 773
+      "tools": 654,
+      "narrowed": 68,
+      "total": 891
     },
     "scenarios": {
       "idle": {
-        "tokens": 536,
+        "tokens": 491,
         "path": "resident schema only",
-        "percentSaved": 91.4,
-        "ratio": 11.6
+        "percentSaved": 92.1,
+        "ratio": 12.6
       },
       "direct": {
-        "tokens": 668,
-        "path": "search + tools(query), auto-enabled",
-        "percentSaved": 89.2,
-        "ratio": 9.3
+        "tokens": 653,
+        "path": "search + enable + tools(query)",
+        "percentSaved": 89.5,
+        "ratio": 9.5
       },
       "cautious": {
-        "tokens": 1309,
+        "tokens": 1382,
         "path": "search + inspect + enable + full tools",
-        "percentSaved": 78.9,
-        "ratio": 4.7
+        "percentSaved": 77.7,
+        "ratio": 4.5
       }
     }
   },
@@ -272,65 +274,65 @@
     {
       "servers": 4,
       "classicTokens": 6200,
-      "hubResidentTokens": 536,
-      "percentSaved": 91.4
+      "hubResidentTokens": 491,
+      "percentSaved": 92.1
     },
     {
       "servers": 7,
       "classicTokens": 10850,
-      "hubResidentTokens": 621,
-      "percentSaved": 94.3
+      "hubResidentTokens": 576,
+      "percentSaved": 94.7
     },
     {
       "servers": 10,
       "classicTokens": 15500,
-      "hubResidentTokens": 698,
-      "percentSaved": 95.5
+      "hubResidentTokens": 653,
+      "percentSaved": 95.8
     },
     {
       "servers": 15,
       "classicTokens": 23250,
-      "hubResidentTokens": 819,
-      "percentSaved": 96.5
+      "hubResidentTokens": 774,
+      "percentSaved": 96.7
     },
     {
       "servers": 20,
       "classicTokens": 31000,
-      "hubResidentTokens": 940,
-      "percentSaved": 97
+      "hubResidentTokens": 895,
+      "percentSaved": 97.1
     },
     {
       "servers": 30,
       "classicTokens": 46500,
-      "hubResidentTokens": 582,
-      "percentSaved": 98.7
+      "hubResidentTokens": 537,
+      "percentSaved": 98.8
     },
     {
       "servers": 43,
       "classicTokens": 66650,
-      "hubResidentTokens": 637,
-      "percentSaved": 99
+      "hubResidentTokens": 592,
+      "percentSaved": 99.1
     },
     {
       "servers": 60,
       "classicTokens": 93000,
-      "hubResidentTokens": 709,
-      "percentSaved": 99.2
+      "hubResidentTokens": 664,
+      "percentSaved": 99.3
     }
   ],
   "skills": {
     "count": 10,
     "servers": 4,
-    "toolTokens": 785,
-    "instructionsTokens": 296,
-    "residentTokens": 1081
+    "toolTokens": 744,
+    "instructionsTokens": 310,
+    "residentTokens": 1054
   },
   "savings": {
-    "staticRatio": 11.6,
-    "staticPercent": 91.4,
-    "directPercent": 89.2,
-    "cautiousPercent": 78.9,
-    "breakEvenDirect": 47,
-    "breakEvenCautious": 8
+    "staticRatio": 12.6,
+    "staticPercent": 92.1,
+    "directPercent": 89.5,
+    "cautiousPercent": 77.7,
+    "breakEvenDirect": 35.2,
+    "breakEvenCautious": 6.4
   }
 }

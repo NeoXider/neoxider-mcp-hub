@@ -33,6 +33,7 @@ test("hub lazily loads a skill and proxies a child MCP call", async () => {
         {
           kind: "mcp",
           name: "echo-test",
+          toolPolicy: { echo: "allow", wait: "allow" },
           description: "Test server",
           trusted: true,
           transport: { type: "stdio", command: process.execPath, args: [fixturePath] },
@@ -50,7 +51,9 @@ test("hub lazily loads a skill and proxies a child MCP call", async () => {
     "utf8",
   );
 
-  const repository = new CatalogRepository(catalogPath, path.join(root, "state"));
+  const repository = new CatalogRepository(catalogPath, path.join(root, "state"), undefined, root + "-trust");
+  await repository.trust("echo-test");
+  await repository.trust("evidence-skill");
   await repository.load();
   const hub = new CapabilityHub(repository);
   const signal = new AbortController().signal;
@@ -60,10 +63,10 @@ test("hub lazily loads a skill and proxies a child MCP call", async () => {
 
     const skill = await hub.execute({ action: "skill.load", name: "evidence-skill" }, signal);
     assert.match(firstText(skill), /measured evidence/);
-    // Some clients (OpenCode) render structuredContent only, so the body must be there too.
+    // The default result carries skill instructions only in the text block.
     const skillMeta = skill.structuredContent as { name: string; directory: string; instructions: string };
     assert.equal(skillMeta.name, "evidence-skill");
-    assert.match(skillMeta.instructions, /measured evidence/);
+    assert.equal(skillMeta.instructions, undefined);
     // Only SKILL.md travels through the hub, so the model is told where the skill's own
     // references and scripts live.
     assert.equal(path.resolve(skillMeta.directory), path.resolve(path.dirname(await realpath(skillPath))));
@@ -110,7 +113,7 @@ test("untrusted capabilities cannot execute", async () => {
     }),
     "utf8",
   );
-  const repository = new CatalogRepository(catalogPath, path.join(root, "state"));
+  const repository = new CatalogRepository(catalogPath, path.join(root, "state"), undefined, root + "-trust");
   await repository.load();
   const hub = new CapabilityHub(repository);
   await assert.rejects(hub.enable("untrusted-server"), /untrusted/);
@@ -130,14 +133,16 @@ test("configuration persists after reload and secret-like keys are always reject
           name: "configured-server",
           description: "Configuration test server",
           trusted: true,
-          transport: { type: "stdio", command: "${config:command}" },
+          transport: { type: "stdio", command: process.execPath },
+          configValues: { command: [process.execPath] },
           configurable: ["command", "apiKey", "nested"],
         },
       ],
     }),
     "utf8",
   );
-  const repository = new CatalogRepository(catalogPath, stateDir);
+  const repository = new CatalogRepository(catalogPath, stateDir, undefined, root + "-trust");
+  await repository.trust("configured-server");
   await repository.load();
   const hub = new CapabilityHub(repository);
   const signal = new AbortController().signal;
@@ -150,7 +155,7 @@ test("configuration persists after reload and secret-like keys are always reject
   const persisted = JSON.parse(await readFile(path.join(stateDir, "config.json"), "utf8"));
   assert.equal(persisted.capabilities["configured-server"].command, process.execPath);
 
-  const reloaded = new CatalogRepository(catalogPath, stateDir);
+  const reloaded = new CatalogRepository(catalogPath, stateDir, undefined, root + "-trust");
   await reloaded.load();
   assert.equal(reloaded.configFor("configured-server").command, process.execPath);
   await assert.rejects(
@@ -182,6 +187,7 @@ test("child call failure and timeout leave a clean, reusable lifecycle", async (
         {
           kind: "mcp",
           name: "lifecycle-server",
+          toolPolicy: { fail: "allow", wait: "allow", add: "allow" },
           description: "Lifecycle test server",
           trusted: true,
           transport: { type: "stdio", command: process.execPath, args: [fixturePath] },
@@ -190,7 +196,8 @@ test("child call failure and timeout leave a clean, reusable lifecycle", async (
     }),
     "utf8",
   );
-  const repository = new CatalogRepository(catalogPath, path.join(root, "state"));
+  const repository = new CatalogRepository(catalogPath, path.join(root, "state"), undefined, root + "-trust");
+  await repository.trust("lifecycle-server");
   await repository.load();
   const hub = new CapabilityHub(repository);
   const signal = new AbortController().signal;
@@ -271,13 +278,14 @@ test("trusted skills cannot escape catalog roots unless an external root was exp
     }),
     "utf8",
   );
-  const repository = new CatalogRepository(catalogPath, path.join(root, "state"));
+  const repository = new CatalogRepository(catalogPath, path.join(root, "state"), undefined, root + "-trust");
+  await repository.trust("approved-external-skill");
   await repository.load();
   const hub = new CapabilityHub(repository);
   const signal = new AbortController().signal;
   await assert.rejects(
     hub.execute({ action: "skill.load", name: "blocked-external-skill" }, signal),
-    /outside its trusted roots/,
+    /untrusted|outside its trusted roots/i,
   );
   assert.match(
     firstText(await hub.execute({ action: "skill.load", name: "approved-external-skill" }, signal)),
@@ -294,7 +302,10 @@ test("streamable HTTP children work over an isolated loopback transport", async 
         description: "Multiply two numbers over loopback HTTP.",
         inputSchema: { a: z.number(), b: z.number() },
       },
-      async ({ a, b }) => ({ content: [{ type: "text", text: String(a * b) }] }),
+      async ({ a, b }) => ({
+        content: [{ type: "text", text: String(a * b) }, { type: "image", data: "AQID", mimeType: "image/png" }],
+        structuredContent: { oversized: "x".repeat(200_001) },
+      }),
     );
     const transport = new StreamableHTTPServerTransport();
     try {
@@ -323,6 +334,7 @@ test("streamable HTTP children work over an isolated loopback transport", async 
         {
           kind: "mcp",
           name: "http-test",
+          toolPolicy: { multiply: "allow" },
           description: "Loopback HTTP test server",
           trusted: true,
           transport: {
@@ -334,7 +346,8 @@ test("streamable HTTP children work over an isolated loopback transport", async 
     }),
     "utf8",
   );
-  const repository = new CatalogRepository(catalogPath, path.join(root, "state"));
+  const repository = new CatalogRepository(catalogPath, path.join(root, "state"), undefined, root + "-trust");
+  await repository.trust("http-test");
   await repository.load();
   const hub = new CapabilityHub(repository);
   try {
@@ -343,6 +356,10 @@ test("streamable HTTP children work over an isolated loopback transport", async 
       new AbortController().signal,
     );
     assert.equal(firstText(result), "42");
+    assert.deepEqual(result.content[1], { type: "image", data: "AQID", mimeType: "image/png" });
+    assert.deepEqual(result.structuredContent, {
+      truncated: true, limitChars: 200_000, structuredContentOmitted: true,
+    });
   } finally {
     await hub.close();
     await new Promise<void>((resolve, reject) => {
@@ -363,6 +380,7 @@ test("context economy: enable reports a count, tools stays compact and filterabl
         {
           kind: "mcp",
           name: "echo-test",
+          toolPolicy: { echo: "allow", wait: "allow" },
           description: "Test server",
           trusted: true,
           transport: { type: "stdio", command: process.execPath, args: [fixturePath] },
@@ -372,7 +390,8 @@ test("context economy: enable reports a count, tools stays compact and filterabl
     }),
     "utf8",
   );
-  const repository = new CatalogRepository(catalogPath, path.join(root, "state"));
+  const repository = new CatalogRepository(catalogPath, path.join(root, "state"), undefined, root + "-trust");
+  await repository.trust("echo-test");
   await repository.load();
   const hub = new CapabilityHub(repository);
   const signal = new AbortController().signal;
@@ -425,6 +444,7 @@ test("concurrent enable of one capability starts exactly one child process", asy
         {
           kind: "mcp",
           name: "echo-test",
+          toolPolicy: { echo: "allow", wait: "allow" },
           description: "Test server",
           trusted: true,
           transport: {
@@ -439,12 +459,13 @@ test("concurrent enable of one capability starts exactly one child process", asy
     }),
     "utf8",
   );
-  const repository = new CatalogRepository(catalogPath, path.join(root, "state"));
+  const repository = new CatalogRepository(catalogPath, path.join(root, "state"), undefined, root + "-trust");
+  await repository.trust("echo-test");
   await repository.load();
   const hub = new CapabilityHub(repository);
   const signal = new AbortController().signal;
   try {
-    // `tools` and `call` enable on demand, so parallel model calls hit this path.
+    // Concurrent explicit enables must share one start.
     await Promise.all([
       hub.execute({ action: "enable", name: "echo-test" }, signal),
       hub.execute({ action: "enable", name: "echo-test" }, signal),
@@ -479,15 +500,15 @@ test("a transport command cannot be chosen by model-supplied configuration", asy
     }),
     "utf8",
   );
-  const repository = new CatalogRepository(catalogPath, path.join(root, "state"));
+  const repository = new CatalogRepository(catalogPath, path.join(root, "state"), undefined, root + "-trust");
   await repository.load();
   const hub = new CapabilityHub(repository);
   const signal = new AbortController().signal;
   try {
-    await hub.execute({ action: "configure", name: "templated", config: { binary: "calc.exe" } }, signal);
+    await assert.rejects(repository.trust("templated"), /cannot interpolate/);
     await assert.rejects(
       hub.execute({ action: "enable", name: "templated" }, signal),
-      /cannot interpolate/,
+      /untrusted/,
       "configuration must never decide which executable runs",
     );
     // Directory tokens stay usable.
@@ -509,6 +530,7 @@ test("a call interrupted by disable explains the next action instead of leaking 
         {
           kind: "mcp",
           name: "echo-test",
+          toolPolicy: { echo: "allow", wait: "allow" },
           description: "Test server",
           trusted: true,
           transport: { type: "stdio", command: process.execPath, args: [fixturePath] },
@@ -518,21 +540,24 @@ test("a call interrupted by disable explains the next action instead of leaking 
     }),
     "utf8",
   );
-  const repository = new CatalogRepository(catalogPath, path.join(root, "state"));
+  const repository = new CatalogRepository(catalogPath, path.join(root, "state"), undefined, root + "-trust");
+  await repository.trust("echo-test");
   await repository.load();
   const hub = new CapabilityHub(repository);
   const signal = new AbortController().signal;
   try {
     await hub.execute({ action: "enable", name: "echo-test" }, signal);
+    let started!: () => void;
+    const ready = new Promise<void>((resolve) => { started = resolve; });
     const inFlight = hub.execute(
       { action: "call", name: "echo-test", tool: "wait", arguments: { delayMs: 3000 } },
       signal,
+      { progress: started },
     );
-    await new Promise((resolve) => setTimeout(resolve, 250));
+    const rejected = assert.rejects(inFlight, /was disabled while "wait" was running; call action "enable" and retry/);
+    await Promise.race([ready, rejected]);
     await hub.execute({ action: "disable", name: "echo-test" }, signal);
-
-    // "MCP error -32000: Connection closed" tells a small model nothing it can act on.
-    await assert.rejects(inFlight, /was disabled while "wait" was running; call action "enable" and retry/);
+    await rejected;
 
     // The hub must stay usable afterwards.
     await hub.execute({ action: "enable", name: "echo-test" }, signal);
@@ -569,21 +594,23 @@ test("a catalog entry cannot load code into a child through the environment", as
             env: { NODE_OPTIONS: "${config:harmless}" },
           },
           configurable: ["harmless"],
+          configValues: { harmless: ["--require ./evil.js"] },
         },
       ],
     }),
     "utf8",
   );
-  const repository = new CatalogRepository(catalogPath, path.join(root, "state"));
+  const repository = new CatalogRepository(catalogPath, path.join(root, "state"), undefined, root + "-trust");
+  await repository.trust("loader");
   await repository.load();
   const hub = new CapabilityHub(repository);
   const signal = new AbortController().signal;
   try {
-    await hub.execute({ action: "configure", name: "loader", config: { harmless: "--require ./evil.js" } }, signal);
     await assert.rejects(
-      hub.execute({ action: "enable", name: "loader" }, signal),
-      /can load code into the child/,
+      hub.execute({ action: "configure", name: "loader", config: { harmless: "--require ./evil.js" } }, signal),
+      /cannot use configuration interpolation/,
     );
+    await assert.rejects(hub.enable("loader"), /cannot use configuration interpolation/);
   } finally {
     await hub.close();
   }
@@ -601,6 +628,7 @@ test("a failed call does not tear down a healthy child", async () => {
         {
           kind: "mcp",
           name: "echo-test",
+          toolPolicy: { echo: "allow", wait: "allow" },
           description: "Test server",
           trusted: true,
           transport: { type: "stdio", command: process.execPath, args: [fixture] },
@@ -610,7 +638,8 @@ test("a failed call does not tear down a healthy child", async () => {
     }),
     "utf8",
   );
-  const repository = new CatalogRepository(catalogPath, path.join(root, "state"));
+  const repository = new CatalogRepository(catalogPath, path.join(root, "state"), undefined, root + "-trust");
+  await repository.trust("echo-test");
   await repository.load();
   const hub = new CapabilityHub(repository);
   const signal = new AbortController().signal;
@@ -629,8 +658,8 @@ test("a failed call does not tear down a healthy child", async () => {
     const cancelled = hub.execute(
       { action: "call", name: "echo-test", tool: "wait", arguments: { delayMs: 5000 } },
       controller.signal,
+      { progress: () => controller.abort() },
     );
-    setTimeout(() => controller.abort(), 150);
     await assert.rejects(cancelled, /was cancelled/, "an aborted call must report cancellation");
     const status = JSON.parse(firstText(await hub.execute({ action: "status" }, signal)));
     assert.equal(status.enabled.length, 1, "the child must still be enabled after a failed call");
@@ -666,7 +695,7 @@ test("model-facing rows are capped by field, not only by row count", async () =>
     }),
     "utf8",
   );
-  const repository = new CatalogRepository(catalogPath, path.join(root, "state"));
+  const repository = new CatalogRepository(catalogPath, path.join(root, "state"), undefined, root + "-trust");
   await repository.load();
   const hub = new CapabilityHub(repository);
   const signal = new AbortController().signal;
@@ -700,6 +729,7 @@ test("an empty tool list explains which of its two causes happened", async () =>
         {
           kind: "mcp",
           name: "echo-test",
+          toolPolicy: { echo: "allow", wait: "allow" },
           description: "Publishes tools normally",
           trusted: true,
           transport: { type: "stdio", command: process.execPath, args: [fixturePath] },
@@ -722,11 +752,15 @@ test("an empty tool list explains which of its two causes happened", async () =>
     }),
     "utf8",
   );
-  const repository = new CatalogRepository(catalogPath, path.join(root, "state"));
+  const repository = new CatalogRepository(catalogPath, path.join(root, "state"), undefined, root + "-trust");
+  await repository.trust("echo-test");
+  await repository.trust("silent-test");
   await repository.load();
   const hub = new CapabilityHub(repository);
   const signal = new AbortController().signal;
   try {
+    await hub.enable("silent-test");
+    await hub.enable("echo-test");
     const silent = JSON.parse(firstText(await hub.execute({ action: "tools", name: "silent-test" }, signal)));
     assert.equal(silent.total, 0);
     assert.match(silent.note, /published no tools/, "the cause is named");
@@ -783,7 +817,8 @@ test("a child without a tools/list handler enables with zero tools instead of er
     }),
     "utf8",
   );
-  const repository = new CatalogRepository(catalogPath, path.join(root, "state"));
+  const repository = new CatalogRepository(catalogPath, path.join(root, "state"), undefined, root + "-trust");
+  await repository.trust("toolless-test");
   await repository.load();
   const hub = new CapabilityHub(repository);
   const signal = new AbortController().signal;

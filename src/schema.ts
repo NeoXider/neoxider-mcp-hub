@@ -5,7 +5,9 @@ const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
 const nameSchema = z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/).max(80);
 const stringList = z.array(z.string().min(1).max(500)).max(100).optional();
 
-const capabilityBaseSchema = z.object({
+const envName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/);
+const timeout = z.number().int().positive().max(2_147_483_647).optional();
+const capabilityBaseSchema = z.strictObject({
   kind: z.enum(["mcp", "skill"]),
   name: nameSchema,
   description: z.string().min(1).max(2_000),
@@ -13,20 +15,21 @@ const capabilityBaseSchema = z.object({
   trusted: z.boolean(),
   source: z.string().max(2_000).optional(),
   permissions: stringList,
+  declaredPermissions: stringList,
   clients: z.array(nameSchema).max(20).optional(),
   excludeClients: z.array(nameSchema).max(20).optional(),
 });
 
-const stdioTransportSchema = z.object({
+const stdioTransportSchema = z.strictObject({
   type: z.literal("stdio"),
   command: z.string().min(1).max(2_000),
   args: z.array(z.string().max(4_000)).max(200).optional(),
   cwd: z.string().max(2_000).optional(),
-  requiredEnv: stringList,
-  env: z.record(z.string(), z.string().max(8_000)).optional(),
+  requiredEnv: z.array(envName).max(100).optional(),
+  env: z.record(envName, z.string().max(8_000)).optional(),
 });
 
-const httpTransportSchema = z.object({
+const httpTransportSchema = z.strictObject({
   type: z.literal("streamable-http"),
   // z.url() accepts any scheme, so a catalog entry could name file:// or point plain http
   // at an internal host. Encrypted transport is required, except on loopback where there
@@ -45,8 +48,8 @@ const httpTransportSchema = z.object({
   headersFromEnv: z
     .record(
       z.string(),
-      z.object({
-        env: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/),
+      z.strictObject({
+        env: envName,
         prefix: z.string().max(200).optional(),
       }),
     )
@@ -57,11 +60,15 @@ export const mcpCapabilitySchema = capabilityBaseSchema.extend({
   kind: z.literal("mcp"),
   transport: z.union([stdioTransportSchema, httpTransportSchema]),
   configurable: stringList,
+  configValues: z.record(z.string().min(1).max(500), z.array(z.string().max(8_000)).min(1).max(100)).optional(),
+  toolPolicy: z.record(z.string().min(1).max(500), z.enum(["allow", "ask", "deny"])).optional(),
+  timeoutMs: timeout,
+  idleTimeoutMs: timeout,
 });
 
 export const skillCapabilitySchema = capabilityBaseSchema.extend({
   kind: z.literal("skill"),
-  skill: z.object({
+  skill: z.strictObject({
     type: z.literal("file"),
     path: z.string().min(1).max(2_000),
     allowedRoots: stringList,
@@ -73,18 +80,18 @@ export const capabilityEntrySchema = z.discriminatedUnion("kind", [
   skillCapabilitySchema,
 ]);
 
-export const proposalDocumentSchema = z.object({
+export const proposalDocumentSchema = z.strictObject({
   id: z.uuid(),
   createdAt: z.iso.datetime(),
   entry: capabilityEntrySchema,
 });
 
-export const catalogDocumentSchema = z.object({
+export const catalogDocumentSchema = z.strictObject({
   version: z.literal(1),
   entries: z.array(capabilityEntrySchema).max(10_000),
 });
 
-export const persistedConfigSchema = z.object({
+export const persistedConfigSchema = z.strictObject({
   version: z.literal(1),
   capabilities: z.record(z.string(), z.record(z.string(), z.json())),
 });
@@ -99,58 +106,30 @@ function boundedString(max: number) {
   return z.string().refine((value) => value.length <= max, { message: `At most ${max} characters` });
 }
 
-export const hubInputShape = {
-  action: z
-    .enum([
-      "search",
-      "inspect",
-      "status",
-      "configure",
-      "enable",
-      "disable",
-      "tools",
-      "call",
-      "skill.load",
-      "propose",
-      "proposals",
-      "catalog.reload",
-      "page",
-    ])
-    .describe("Operation to perform."),
-  query: boundedString(500).optional().describe("Search text. With action search it filters the catalog; with action tools it filters that server's tool names and descriptions."),
-  kind: z.enum(["mcp", "skill"]).optional().describe("Optional capability type filter."),
+export const readInputSchema = z.strictObject({
+  action: z.enum(["search", "inspect", "status", "tools", "skill.load", "proposals", "page"]),
+  query: boundedString(500).optional().describe("Filter search or tools."),
+  kind: z.enum(["mcp", "skill"]).optional(),
   name: boundedString(80).optional().describe("Exact capability name."),
-  tool: boundedString(500).optional().describe("Raw child MCP tool name for call."),
-  // One payload field instead of three. `argumentsJson`, `configJson` and `entryJson`
-  // were mutually exclusive — no action ever read more than one — yet every host paid
-  // for all three schemas in every prompt. A measured decomposition of the 466-token
-  // resident cost put 288 of it in this input schema, more than the catalog listing and
-  // the description put together, which made the redundancy the largest target left.
-  //
-  // `call` arguments additionally accept the structured `arguments` object below. It is
-  // advertised here rather than shimmed, because the MCP SDK strips unknown keys
-  // against this shape before the handler ever runs — only a declared field survives.
-  payloadJson: boundedString(200_000)
-    .optional()
-    .describe(
-      'JSON object for the action: arguments for call (e.g. {"url":"https://example.com"}), non-secret whitelisted configuration for configure and enable, or a capability proposal for propose.',
-    ),
-  // Structured form of the call arguments: any object, projected as a bare object with
-  // `additionalProperties: true`. A record would add `propertyNames` and an empty-schema
-  // `additionalProperties`, both outside the subset above, and a typed union would cost a
-  // recursive schema in every prompt.
-  arguments: z
-    .looseObject({})
-    .meta({ additionalProperties: true })
-    .optional()
-    .describe(
-      'Call arguments as an object (e.g. {"url":"https://example.com"}). Prefer this over payloadJson for action call; the two must not be combined.',
-    ),
-  includeSchema: z
-    .boolean()
-    .optional()
-    .describe("Include full child tool schemas. Leave false unless arguments cannot be inferred."),
-  // One field for paging rather than a result id plus a page number: every property here
-  // is paid for in every prompt, and the cursor is copied verbatim from a result footer.
-  cursor: boundedString(80).optional().describe("For action page: the cursor from a paged result's last line."),
-};
+  includeSchema: z.boolean().optional().describe("Include child tool schemas."),
+  cursor: boundedString(80).optional().describe("For page, copy the previous result cursor."),
+});
+
+export const actionInputSchema = z.strictObject({
+  action: z.enum([
+    "configure", "enable", "disable", "call", "propose", "catalog.reload",
+    "resources", "resource.read", "prompts", "prompt.get",
+  ]),
+  name: boundedString(80).optional().describe("Exact capability name."),
+  cursor: boundedString(8_000).optional().describe("Child nextCursor for resources or prompts."),
+  tool: boundedString(4_000).optional().describe("Child tool name, resource URI or prompt name."),
+  payloadJson: boundedString(200_000).optional().describe(
+    "JSON object for configure or enable settings, a proposal entry, or an alternative to arguments.",
+  ),
+  arguments: z.looseObject({}).meta({ additionalProperties: true }).optional()
+    .describe("Arguments for call or prompt.get. Omit payloadJson when using this field."),
+});
+
+export function isReadAction(action: unknown): boolean {
+  return readInputSchema.shape.action.safeParse(action).success;
+}

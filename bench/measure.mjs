@@ -1,12 +1,7 @@
 #!/usr/bin/env node
-// Measures what a host actually has to put into a model's context to expose tools.
-//
-// Classic MCP: every configured server contributes every tool definition to the
-// system prompt, permanently. Capability Hub contributes one tool definition, and
-// pays instead at runtime for discovery calls. Both sides are measured here the
-// same way: start the real server over stdio, ask for tools/list, and count tokens
-// of the exact JSON a host injects per tool.
-import { mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from "node:fs";
+// Measure the running hub against checked-in costs for the four classic servers.
+import { writeFileSync, readFileSync } from "node:fs";
+import { fixtureEntries, outerTool, withBenchCatalog } from "./fixtures.mjs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -16,8 +11,6 @@ import { encode } from "gpt-tokenizer/encoding/o200k_base";
 const benchDir = path.dirname(fileURLToPath(import.meta.url));
 const packageDir = path.resolve(benchDir, "..");
 const snapshotDir = path.join(benchDir, "snapshots");
-const npx = process.platform === "win32" ? "npx.cmd" : "npx";
-
 // Real, published MCP servers. Pinned so the published numbers stay reproducible.
 const SERVERS = [
   { name: "everything", package: "@modelcontextprotocol/server-everything@2026.8.18", note: "MCP reference server" },
@@ -60,7 +53,7 @@ async function withClient(command, args, env, run) {
   const transport = new StdioClientTransport({
     command,
     args,
-    env: { ...process.env, ...env },
+    env,
     stderr: "ignore",
   });
   const client = new Client({ name: "capability-hub-bench", version: "1.0.0" });
@@ -72,29 +65,28 @@ async function withClient(command, args, env, run) {
   }
 }
 
-async function measureServer(server) {
+function measureServer(server) {
   const snapshot = path.join(snapshotDir, `${server.name}.json`);
-  if (existsSync(snapshot)) {
-    const cached = JSON.parse(readFileSync(snapshot, "utf8"));
-    return { ...server, ...cached, source: "snapshot" };
+  const cached = JSON.parse(readFileSync(snapshot, "utf8"));
+  if (!cached.toolCount || cached.totalTokens !== cached.tools.reduce((sum, tool) => sum + tool.cost, 0)) {
+    throw new Error("Missing or invalid snapshot: " + snapshot);
   }
-  const listed = await withClient(npx, ["-y", server.package], {}, (client) => client.listTools(undefined, { timeout: 180_000 }));
-  const tools = listed.tools.map((tool) => ({ name: tool.name, cost: toolCost(tool) }));
-  const result = { tools, toolCount: tools.length, totalTokens: tools.reduce((sum, t) => sum + t.cost, 0) };
-  mkdirSync(snapshotDir, { recursive: true });
-  writeFileSync(snapshot, `${JSON.stringify(result, null, 2)}\n`, "utf8");
-  return { ...server, ...result, source: "live" };
+  return { ...server, ...cached, source: "snapshot" };
 }
 
-// The hub is measured exactly like the others: start it, read its real tools/list.
+function withHub(entries, run) {
+  return withBenchCatalog(entries, ({ catalogPath, stateDir, trustDir }) => {
+    const args = [path.join(packageDir, "dist", "src", "server.js"), "--catalog", catalogPath, "--state", stateDir];
+    const start = performance.now();
+    return withClient(process.execPath, args, { NEOXIDER_HUB_TRUST_DIR: trustDir }, client =>
+      run(client, Math.round(performance.now() - start)));
+  });
+}
+
 async function measureHub() {
-  const args = [
-    path.join(packageDir, "dist", "src", "server.js"),
-    "--catalog", path.join(benchDir, "catalog.json"),
-    "--state", path.join(benchDir, "state"),
-  ];
-  return withClient(process.execPath, args, {}, async (client) => {
+  return withHub(fixtureEntries(), async (client, hubMs) => {
     const listed = await client.listTools(undefined, { timeout: 180_000 });
+    if (listed.tools.length !== 2) throw new Error("Expected both hub tools");
     // Initialize instructions are resident too: hosts that honour them put them in the
     // system prompt next to the tool. The hub sends them only for a catalog with skills.
     const instructionsTokens = instructionCost(client);
@@ -102,12 +94,15 @@ async function measureHub() {
 
     // Runtime discovery: what a task actually spends to find and open one capability.
     const text = async (input) => {
-      const result = await client.callTool({ name: "capability_hub", arguments: input }, undefined, { timeout: 180_000 });
+      const result = await client.callTool({ name: outerTool(input.action), arguments: input }, undefined, { timeout: 180_000 });
+      if (result.isError) throw new Error(input.action + " failed: " + JSON.stringify(result.content));
       return result.content.map((part) => (part.type === "text" ? part.text : "")).join("");
     };
     const search = await text({ action: "search", query: "browser automation" });
     const inspect = await text({ action: "inspect", name: DISCOVERY_TARGET });
+    const start = performance.now();
     const enabled = await text({ action: "enable", name: DISCOVERY_TARGET });
+    const enableMs = Math.round(performance.now() - start);
     const toolList = await text({ action: "tools", name: DISCOVERY_TARGET });
     // `tools` accepts a query and narrows before returning, which is what an agent that
     // already knows roughly what it wants actually sends. Measuring only the unnarrowed
@@ -123,6 +118,7 @@ async function measureHub() {
     }
 
     return {
+      coldStartMs: { hub: hubMs, playwrightEnable: enableMs },
       toolCount: listed.tools.length,
       staticTokens,
       instructionsTokens,
@@ -142,44 +138,23 @@ async function measureHub() {
 // tools/list actually costs. Entry prose is sized to the real catalog's mean, so the curve
 // reflects catalogs like the ones people write rather than one-word placeholders.
 async function measureHubResident(count, extraEntries = []) {
-  const template = JSON.parse(readFileSync(path.join(benchDir, "catalog.json"), "utf8"));
+  const template = { entries: fixtureEntries() };
   const entries = [];
   for (let index = 0; index < count; index += 1) {
     const source = template.entries[index % template.entries.length];
     entries.push({ ...source, name: count === template.entries.length ? source.name : `${source.name}-${String(index).padStart(2, "0")}` });
   }
   entries.push(...extraEntries);
-  const scalingCatalog = path.join(snapshotDir, "scaling-catalog.tmp.json");
-  mkdirSync(snapshotDir, { recursive: true });
-  writeFileSync(scalingCatalog, JSON.stringify({ version: 1, entries }), "utf8");
-  try {
-    const args = [
-      path.join(packageDir, "dist", "src", "server.js"),
-      "--catalog", scalingCatalog,
-      "--state", path.join(benchDir, "state"),
-    ];
-    return await withClient(process.execPath, args, {}, async (client) => {
-      const listed = await client.listTools(undefined, { timeout: 180_000 });
-      const tool = listed.tools.reduce((sum, entry) => sum + toolCost(entry), 0);
-      const instructions = instructionCost(client);
-      return extraEntries.length === 0 ? tool + instructions : { tool, instructions, total: tool + instructions };
-    });
-  } finally {
-    rmSync(scalingCatalog, { force: true });
-  }
+  return withHub(entries, async client => {
+    const listed = await client.listTools();
+    const tool = listed.tools.reduce((sum, entry) => sum + toolCost(entry), 0);
+    const instructions = instructionCost(client);
+    return extraEntries.length === 0 ? tool + instructions : { tool, instructions, total: tool + instructions };
+  });
 }
 
 async function main() {
-  const measured = [];
-  for (const server of SERVERS) {
-    process.stderr.write(`measuring ${server.name}...\n`);
-    try {
-      measured.push(await measureServer(server));
-    } catch (error) {
-      process.stderr.write(`  SKIPPED ${server.name}: ${error instanceof Error ? error.message : String(error)}\n`);
-      measured.push({ ...server, skipped: true, reason: String(error) });
-    }
-  }
+  const measured = SERVERS.map(measureServer);
   process.stderr.write("measuring capability hub...\n");
   const hub = await measureHub();
 
@@ -187,23 +162,11 @@ async function main() {
   const classicTotal = usable.reduce((sum, entry) => sum + entry.totalTokens, 0);
   const classicTools = usable.reduce((sum, entry) => sum + entry.toolCount, 0);
 
-  // There is no single "per task" number, and reporting one was the previous version's
-  // mistake: it charged every task the most expensive path (search + inspect + enable +
-  // the unnarrowed tool list) and published the result as typical. Three scenarios,
-  // ordered by how often they actually occur:
-  //
-  //   idle     the task needs no capability. This is the common case in a real session,
-  //            and it costs nothing beyond the resident broker schema.
-  //   direct   the task opens one capability and knows roughly what it wants. `tools`
-  //            starts the server itself, so `enable` is not on this path.
-  //   cautious the agent also reviews permissions and reads the full tool list.
-  //
-  // The cost of the tool's own result is excluded throughout: classic MCP pays exactly
-  // the same tokens for it, so it cancels and does not belong in an overhead comparison.
+  // Count each discovery reply once, excluding the eventual child result.
   const d = hub.discovery;
   const scenarios = {
     idle: { tokens: hub.staticTokens, path: "resident schema only" },
-    direct: { tokens: hub.staticTokens + d.search + d.narrowed, path: "search + tools(query), auto-enabled" },
+    direct: { tokens: hub.staticTokens + d.search + d.enable + d.narrowed, path: "search + enable + tools(query)" },
     cautious: { tokens: hub.staticTokens + d.total, path: "search + inspect + enable + full tools" },
   };
   for (const value of Object.values(scenarios)) {
@@ -248,7 +211,7 @@ async function main() {
     encoding: "o200k_base",
     servers: measured,
     classic: { servers: usable.length, tools: classicTools, staticTokens: classicTotal, meanTokensPerServer: Math.round(perServer) },
-    hub: { staticTokens: hub.staticTokens, discovery: hub.discovery, scenarios },
+    hub: { tools: hub.toolCount, instructionsTokens: hub.instructionsTokens, staticTokens: hub.staticTokens, discovery: hub.discovery, scenarios },
     scaling,
     skills: { count: SKILL_SAMPLE.length, servers: 4, toolTokens: skills.tool, instructionsTokens: skills.instructions, residentTokens: skills.total },
     savings: {
@@ -257,13 +220,32 @@ async function main() {
       directPercent: scenarios.direct.percentSaved,
       cautiousPercent: scenarios.cautious.percentSaved,
       // Break-even against the cheap path, which is the one an agent repeats.
-      breakEvenDirect: Number((classicTotal / (d.search + d.narrowed)).toFixed(1)),
-      breakEvenCautious: Number((classicTotal / d.total).toFixed(1)),
+      breakEvenDirect: Number(((classicTotal - hub.staticTokens) / (d.search + d.enable + d.narrowed)).toFixed(1)),
+      breakEvenCautious: Number(((classicTotal - hub.staticTokens) / d.total).toFixed(1)),
     },
   };
 
-  writeFileSync(path.join(benchDir, "results.json"), `${JSON.stringify(report, null, 2)}\n`, "utf8");
+  if (process.argv.includes("--write-results")) writeFileSync(path.join(benchDir, "results.json"), `${JSON.stringify(report, null, 2)}\n`, "utf8");
 
+  if (process.argv.includes("--write-readme")) {
+    const file = path.join(packageDir, "README.md");
+    const previous = readFileSync(file, "utf8");
+    const start = "<!-- benchmark:start -->";
+    const end = "<!-- benchmark:end -->";
+    if (previous.split(start).length !== 2 || previous.split(end).length !== 2 || previous.indexOf(start) >= previous.indexOf(end)) {
+      throw new Error("Expected a single ordered pair of benchmark markers in README.md");
+    }
+    const section = [
+      "", `Four classic servers exposed ${classicTools} tools costing ${classicTotal} tokens in the saved snapshots. The hub exposes two tools.`, "",
+      "| Discovery path | Tokens including resident cost | Saved |", "|---|---:|---:|",
+      ...Object.values(scenarios).map(s => `| ${s.path} | ${s.tokens} | ${s.percentSaved}% |`), "",
+      `Break-even is about ${report.savings.breakEvenDirect} filtered or ${report.savings.breakEvenCautious} full discoveries per session, including enable on both paths.`, "",
+      `For synthetic catalogs of 4–60 servers, the measured resident range is ${Math.min(...scaling.map(r=>r.hubResidentTokens))}–${Math.max(...scaling.map(r=>r.hubResidentTokens))} tokens. Four servers plus ten skills use ${skills.total} tokens, including ${skills.instructions} for startup instructions.`, "",
+      "These are discovery reply and schema costs using o200k_base. [Method and limitations](docs/context-economy.md).", "",
+    ].join(previous.includes("\r\n") ? "\r\n" : "\n");
+    writeFileSync(file, previous.slice(0, previous.indexOf(start) + start.length) + section + previous.slice(previous.indexOf(end)));
+  }
+  console.log("Cold startup, one sample (ms)", hub.coldStartMs);
   const rows = usable.map((entry) =>
     `| \`${entry.package.split("@").slice(0, -1).join("@")}\` | ${entry.note} | ${entry.toolCount} | ${entry.totalTokens.toLocaleString("en-US")} |`,
   );
@@ -271,7 +253,7 @@ async function main() {
   console.log(`|---|---|---:|---:|`);
   console.log(rows.join("\n"));
   console.log(`| **Total (classic MCP)** | | **${classicTools}** | **${classicTotal.toLocaleString("en-US")}** |`);
-  console.log(`| **Capability Hub** | one broker tool | **${hub.toolCount}** | **${hub.staticTokens.toLocaleString("en-US")}** |`);
+  console.log(`| **Capability Hub** | read and action tools | **${hub.toolCount}** | **${hub.staticTokens.toLocaleString("en-US")}** |`);
   console.log("");
   console.log(`| Scenario | Path | Hub tokens | vs classic ${classicTotal.toLocaleString("en-US")} |`);
   console.log(`|---|---|---:|---:|`);
@@ -279,7 +261,7 @@ async function main() {
     console.log(`| ${name} | ${s.path} | ${s.tokens.toLocaleString("en-US")} | **${s.percentSaved}%** saved |`);
   }
   console.log("");
-  console.log(`| Servers configured | Classic tokens | Hub resident | Saved |`);
+  console.log(`| Servers configured | Projected classic tokens | Hub resident | Saved |`);
   console.log(`|---:|---:|---:|---:|`);
   for (const row of scaling) {
     console.log(

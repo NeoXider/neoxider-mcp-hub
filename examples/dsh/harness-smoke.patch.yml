@@ -16,8 +16,12 @@
         serverName: capability_hub
         transport: stdio
         command: !!js process.execPath
+        env:
+          NEOXIDER_HUB_TRUST_DIR: !!js process.env.NEOXIDER_HUB_TRUST_DIR
         args:
           - !!js process.env.CAPABILITY_HUB_SMOKE_SERVER
+          - --client
+          - dsh
           - --catalog
           - !!js process.env.CAPABILITY_HUB_SMOKE_CATALOG
           - --state

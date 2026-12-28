@@ -1,10 +1,11 @@
 {
   "exposedTools": [
+    "capability_hub_read",
     "capability_hub"
   ],
   "childToolCount": 24,
   "calledTool": "browser_navigate",
-  "discoveryTokens": 773,
+  "discoveryTokens": 891,
   "steps": [
     {
       "step": "search (by intent)",
@@ -21,7 +22,7 @@
         "action": "inspect",
         "name": "playwright"
       },
-      "tokens": 121,
+      "tokens": 143,
       "preview": "{\"kind\":\"mcp\",\"name\":\"playwright\",\"description\":\"Drive a real browser: navigate, click, type, read the accessibility tree, take screenshots and inspect network "
     },
     {
@@ -39,8 +40,8 @@
         "action": "tools",
         "name": "playwright"
       },
-      "tokens": 558,
-      "preview": "{\"server\":\"playwright\",\"tools\":[{\"name\":\"browser_close\",\"description\":\"Close the page\"},{\"name\":\"browser_resize\",\"description\":\"Resize the browser window\"},{\"na"
+      "tokens": 654,
+      "preview": "{\"server\":\"playwright\",\"tools\":[{\"name\":\"browser_close\",\"policy\":\"ask\",\"description\":\"Close the page\"},{\"name\":\"browser_resize\",\"policy\":\"ask\",\"description\":\"Re"
     },
     {
       "step": "tools (narrowed by query)",
@@ -49,8 +50,8 @@
         "name": "playwright",
         "query": "navigate"
       },
-      "tokens": 60,
-      "preview": "{\"server\":\"playwright\",\"tools\":[{\"name\":\"browser_navigate\",\"description\":\"Navigate to a URL\"},{\"name\":\"browser_navigate_back\",\"description\":\"Go back to the prev"
+      "tokens": 68,
+      "preview": "{\"server\":\"playwright\",\"tools\":[{\"name\":\"browser_navigate\",\"policy\":\"allow\",\"description\":\"Navigate to a URL\"},{\"name\":\"browser_navigate_back\",\"policy\":\"ask\",\"d"
     },
     {
       "step": "tools (one schema, opt-in)",
@@ -60,8 +61,8 @@
         "query": "browser_navigate",
         "includeSchema": true
       },
-      "tokens": 144,
-      "preview": "{\"server\":\"playwright\",\"tools\":[{\"name\":\"browser_navigate\",\"description\":\"Navigate to a URL\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\""
+      "tokens": 152,
+      "preview": "{\"server\":\"playwright\",\"tools\":[{\"name\":\"browser_navigate\",\"policy\":\"allow\",\"description\":\"Navigate to a URL\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"url\""
     },
     {
       "step": "call (real child tool)",
@@ -69,10 +70,10 @@
         "action": "call",
         "name": "playwright",
         "tool": "browser_navigate",
-        "payloadJson": "{\"url\":\"data:text/html,<title>capability-hub-proof</title><h1>ok</h1>\"}"
+        "payloadJson": "{\"url\":\"about:blank\"}"
       },
-      "tokens": 107,
-      "preview": "### Ran Playwright code\n```js\nawait page.goto('data:text/html,<title>capability-hub-proof</title><h1>ok</h1>');\n```\n### Page\n- Page URL: data:text/html,<title>c"
+      "tokens": 62,
+      "preview": "### Ran Playwright code\n```js\nawait page.goto('about:blank');\n```\n### Page\n- Page URL: about:blank\n### Snapshot\n- [Snapshot](.playwright-mcp\\page-2026-12-28T05-"
     },
     {
       "step": "disable (stops process)",

@@ -29,6 +29,7 @@ async function echoHub(pageChars?: number): Promise<CapabilityHub> {
         {
           kind: "mcp",
           name: "echo-test",
+          toolPolicy: { echo: "allow", echo_text: "allow" },
           description: "Test server",
           trusted: true,
           transport: { type: "stdio", command: process.execPath, args: [fixturePath] },
@@ -37,7 +38,8 @@ async function echoHub(pageChars?: number): Promise<CapabilityHub> {
     }),
     "utf8",
   );
-  const repository = new CatalogRepository(catalogPath, path.join(root, "state"));
+  const repository = new CatalogRepository(catalogPath, path.join(root, "state"), undefined, root + "-trust");
+  await repository.trust("echo-test");
   await repository.load();
   return new CapabilityHub(repository, pageChars === undefined ? {} : { pageChars });
 }
@@ -48,7 +50,7 @@ const signal = () => new AbortController().signal;
 const LONG = Array.from({ length: 900 }, (_, index) => `line ${String(index).padStart(4, "0")} of a long page`).join("\n");
 
 function body(page: string): string {
-  return page.replace(/\n\[capability_hub: page \d+ of \d+[^\]]*\]$/, "");
+  return page.replace(/\n\[capability_hub_read: page \d+ of \d+[^\]]*\]$/, "");
 }
 
 test("a long call result is served in pages below the DSH pruner threshold and reassembles exactly", async () => {
@@ -62,7 +64,6 @@ test("a long call result is served in pages below the DSH pruner threshold and r
       cursor: "r1:2",
       pages: splitPages(LONG, DEFAULT_PAGE_CHARS).length,
       totalChars: LONG.length,
-      text: firstText,
     });
     assert.match(firstText, /Next page: \{"action":"page","cursor":"r1:2"\}\]$/);
 
@@ -74,7 +75,7 @@ test("a long call result is served in pages below the DSH pruner threshold and r
       assert.ok(pageText.length < DSH_PRUNER_THRESHOLD_CHARS, `a page is ${String(pageText.length)} chars`);
       parts.push(body(pageText));
       const meta = next.structuredContent as { cursor: string | null; text: string };
-      assert.equal(meta.text, pageText, "structuredContent carries the same page, for clients that ignore content.text");
+      assert.equal(meta.text, undefined, "default clients receive the page body once");
       cursor = meta.cursor;
     }
     assert.match(parts.length > 1 ? text(await hub.execute({ action: "page", cursor: `r1:${String(parts.length)}` }, signal())) : "", /the last one\.\]$/);

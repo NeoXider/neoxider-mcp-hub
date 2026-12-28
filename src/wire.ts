@@ -12,14 +12,6 @@ export interface HubWireInput {
   includeSchema?: boolean;
   cursor?: string;
 }
-// `argumentsJson`, `configJson` and `entryJson` were replaced by `payloadJson` in 0.5.0.
-// They stay unhandled on purpose: the MCP SDK validates the incoming object against
-// the advertised shape and STRIPS unknown keys before the handler runs, so reading
-// them here could never fire. A caller pinned to the old names does not get a
-// deprecation path — it gets an empty payload and a confusing error from the child.
-// The structured `arguments` object below is the supported alternative, and it works
-// precisely because it IS advertised in hubInputShape rather than shimmed here.
-
 function parseJsonObject(text: string, field: string): Record<string, JsonValue> {
   const value: unknown = JSON.parse(text);
   if (value === null || Array.isArray(value) || typeof value !== "object") {
@@ -68,6 +60,7 @@ function asJsonObject(value: Record<string, unknown>, field: string): Record<str
 // hearing about, and the alternative is a capability that starts and does nothing.
 const PAYLOAD_TARGET: Partial<Record<HubInput["action"], "arguments" | "config" | "entry">> = {
   call: "arguments",
+  "prompt.get": "arguments",
   configure: "config",
   enable: "config",
   propose: "entry",
@@ -78,14 +71,12 @@ export function decodeWireInput(input: HubWireInput): HubInput {
 
   if (input.payloadJson !== undefined && payloadTarget === undefined) {
     throw new Error(
-      `Action "${input.action}" takes no payloadJson; it is for call, configure, enable and propose`,
+      `Action "${input.action}" takes no payloadJson; it is for call, prompt.get, configure, enable and propose`,
     );
   }
 
-  // The structured object is only advertised for `call`. Anything else is the same
-  // class of mistake as a misrouted payloadJson: worth an error, not a silent no-op.
-  if (input.arguments !== undefined && input.action !== "call") {
-    throw new Error(`Action "${input.action}" takes no arguments; it is for action "call"`);
+  if (input.arguments !== undefined && payloadTarget !== "arguments") {
+    throw new Error(`Action "${input.action}" takes no arguments; it is for action "call" or "prompt.get"`);
   }
   if (input.arguments !== undefined && input.payloadJson !== undefined) {
     throw new Error('Pass call arguments either as "arguments" or as "payloadJson", not both');
@@ -95,7 +86,7 @@ export function decodeWireInput(input: HubWireInput): HubInput {
   const configJson = payloadTarget === "config" ? input.payloadJson : undefined;
   const entryJson = payloadTarget === "entry" ? input.payloadJson : undefined;
 
-  const structuredArguments = input.action === "call" && input.arguments !== undefined
+  const structuredArguments = payloadTarget === "arguments" && input.arguments !== undefined
     ? asJsonObject(input.arguments, "arguments")
     : undefined;
 

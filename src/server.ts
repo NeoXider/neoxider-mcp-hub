@@ -6,9 +6,9 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { CatalogRepository } from "./catalog.js";
-import { declaredToolName, describeHub, hubInstructions } from "./description.js";
+import { ACTION_DESCRIPTION, declaredToolName, describeHub, hubInstructions } from "./description.js";
 import { CapabilityHub } from "./manager.js";
-import { hubInputShape } from "./schema.js";
+import { actionInputSchema, readInputSchema } from "./schema.js";
 import type { HubWireInput } from "./wire.js";
 import { argumentValue, decodeWireInput } from "./wire.js";
 
@@ -32,7 +32,7 @@ async function main(): Promise<void> {
   // hubInstructions). Known for OpenCode; any other client whose name differs passes it.
   const toolName = argumentValue("--tool-name") ?? declaredToolName(clientId);
   if (!/^[A-Za-z0-9_.-]{1,128}$/.test(toolName)) {
-    throw new Error(`--tool-name must be a tool name like "capability_hub_capability_hub", got "${toolName}"`);
+    throw new Error(`--tool-name must be a tool name like "capability_hub_capability_hub_read", got "${toolName}"`);
   }
 
   const repository = new CatalogRepository(catalogPath, stateDir, clientId);
@@ -53,21 +53,55 @@ async function main(): Promise<void> {
   server.server.onclose = () => void hub.close();
 
   server.registerTool(
-    "capability_hub",
+    "capability_hub_read",
     {
-      title: "Lazy MCP and skill capability hub",
+      title: "Read the capability catalog",
       description: describeHub(repository),
-      inputSchema: hubInputShape,
-      annotations: {
-        readOnlyHint: false,
-        destructiveHint: false,
-        idempotentHint: false,
-        openWorldHint: true,
-      },
+      inputSchema: readInputSchema,
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
     async (input, extra) => {
       try {
         return await hub.execute(decodeWireInput(input as HubWireInput), extra.signal);
+      } catch (error) {
+        return errorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "capability_hub",
+    {
+      title: "Manage capabilities and call servers",
+      description: ACTION_DESCRIPTION,
+      inputSchema: actionInputSchema,
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+    },
+    async (input, extra) => {
+      try {
+        const progressToken = extra._meta?.progressToken;
+        return await hub.execute(decodeWireInput(input as HubWireInput), extra.signal, {
+          async ask(name, tool, args) {
+            if (!server.server.getClientCapabilities()?.elicitation?.form) return false;
+            const response = await server.server.elicitInput({
+              mode: "form",
+              message: `Allow this single operation? Review the following untrusted call data.\n${JSON.stringify({ name, tool, args })}`,
+              requestedSchema: {
+                type: "object",
+                properties: { approve: { type: "boolean", title: "Approve once", default: false } },
+                required: ["approve"],
+              },
+            }, { signal: extra.signal, relatedRequestId: extra.requestId });
+            return response.action === "accept" && response.content?.approve === true;
+          },
+          progress(update) {
+            if (progressToken === undefined || extra.signal.aborted) return;
+            void extra.sendNotification({
+              method: "notifications/progress",
+              params: { ...update, progressToken },
+            }).catch(() => { /* A disconnected client cannot receive progress. */ });
+          },
+        });
       } catch (error) {
         return errorResult(error);
       }

@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { CatalogRepository } from "./catalog.js";
+import { isReadAction } from "./schema.js";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
@@ -17,9 +19,11 @@ import { fileURLToPath } from "node:url";
 import { zstdDecompressSync } from "node:zlib";
 
 const HUB_TOOL = "mcp__capability_hub__capability_hub";
+const READ_TOOL = `${HUB_TOOL}_read`;
 const EXPECTED_ACTIONS = [
   "search",
   "inspect",
+  "enable",
   "tools",
   "call",
   "skill.load",
@@ -41,7 +45,7 @@ const EXTERNAL_EXPECTED_ACTIONS = [
 const EXTERNAL_EXPECTED_FINAL_ASSISTANT_TEXT = "CAPABILITY_HUB_EXTERNAL_SMOKE_OK";
 const EXTERNAL_PLAYWRIGHT_URL =
   "data:text/html,%3Ctitle%3Ecapability-hub-external-smoke-EXTERNAL_PLAYWRIGHT_OK%3C/title%3E%3Ch1%3EEXTERNAL_PLAYWRIGHT_OK%3C/h1%3E";
-const VISIBLE_APPROVED_CAPABILITIES = ["web-search-neo", "unity-cli"] as const;
+const VISIBLE_METADATA_CAPABILITIES = ["web-search-neo", "unity-cli"] as const;
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
 const MAX_DIAGNOSTIC_CHARS = 2_000;
 
@@ -84,7 +88,7 @@ export interface HarnessValidation {
   catalogVisibility: {
     webSearchNeo: boolean;
     unityCli: boolean;
-    mode: "isolated-approved-metadata-only";
+    mode: "isolated-unsigned-metadata-only";
   };
   failures: string[];
 }
@@ -265,41 +269,42 @@ export function validateHarnessRecords(
     resultAt,
     toolErrorCount,
   } = parseHarnessTrace(records);
-  const callArgs = calls[3]?.args;
+  const callArgs = calls[4]?.args;
   const childArguments = parseObject(callArgs?.payloadJson);
   const searchText = resultAt(0)?.text ?? "";
   const evidence = {
     searchFoundDemo: /demo-echo/.test(searchText),
     inspectedDemo: /demo-echo/.test(resultAt(1)?.text ?? ""),
-    toolsListedAdd: /(^|\W)add(\W|$)/.test(resultAt(2)?.text ?? ""),
-    sumFive: /(^|\D)5(\D|$)/.test(resultAt(3)?.text ?? ""),
+    toolsListedAdd: /(^|\W)add(\W|$)/.test(resultAt(3)?.text ?? ""),
+    sumFive: /(^|\D)5(\D|$)/.test(resultAt(4)?.text ?? ""),
     skillLoaded: /skill_content|falsifiable|reproducible|ml experiment review/i.test(
-      resultAt(4)?.text ?? "",
+      resultAt(5)?.text ?? "",
     ),
-    statusEnabled: /demo-echo/.test(resultAt(5)?.text ?? "") && /enabled/.test(resultAt(5)?.text ?? ""),
+    statusEnabled: /demo-echo/.test(resultAt(6)?.text ?? "") && /enabled/.test(resultAt(6)?.text ?? ""),
     disabled:
-      /demo-echo/.test(resultAt(6)?.text ?? "") && /"wasEnabled"\s*:\s*true/.test(resultAt(6)?.text ?? ""),
+      /demo-echo/.test(resultAt(7)?.text ?? "") && /"wasEnabled"\s*:\s*true/.test(resultAt(7)?.text ?? ""),
     readOnly: permissionPreset === "read-only",
     exactFinalAssistantToken: finalAssistantText === EXPECTED_FINAL_ASSISTANT_TEXT,
   };
   const catalogVisibility = {
     webSearchNeo: /web-search-neo/.test(searchText),
     unityCli: /unity-cli/.test(searchText),
-    mode: "isolated-approved-metadata-only" as const,
+    mode: "isolated-unsigned-metadata-only" as const,
   };
   const failures: string[] = [];
   if (calls.length !== EXPECTED_ACTIONS.length) {
     failures.push(`expected ${EXPECTED_ACTIONS.length} tool calls, observed ${calls.length}`);
   }
-  if (toolNames.length !== 1 || toolNames[0] !== HUB_TOOL) {
-    failures.push(`only ${HUB_TOOL} may be used`);
+  if (calls.some((call) => call.name !== (isReadAction(call.args?.action) ? READ_TOOL : HUB_TOOL))) {
+    failures.push(`route reads to ${READ_TOOL} and actions to ${HUB_TOOL}`);
   }
   if (JSON.stringify(actions) !== JSON.stringify(EXPECTED_ACTIONS)) {
     failures.push(`unexpected action sequence: ${actions.join(" -> ")}`);
   }
   if (calls[0]?.args?.query !== undefined) failures.push("search must be unfiltered");
   if (calls[1]?.args?.name !== "demo-echo") failures.push("inspect must target demo-echo");
-  if (calls[2]?.args?.name !== "demo-echo") failures.push("tools must target demo-echo");
+  if (calls[2]?.args?.name !== "demo-echo") failures.push("enable must target demo-echo");
+  if (calls[3]?.args?.name !== "demo-echo") failures.push("tools must target demo-echo");
   if (
     callArgs?.name !== "demo-echo" ||
     callArgs.tool !== "add" ||
@@ -308,10 +313,10 @@ export function validateHarnessRecords(
   ) {
     failures.push("call must invoke demo-echo/add with a=2 and b=3");
   }
-  if (calls[4]?.args?.name !== "ml-experiment-review") {
+  if (calls[5]?.args?.name !== "ml-experiment-review") {
     failures.push("skill.load must target ml-experiment-review");
   }
-  if (calls[6]?.args?.name !== "demo-echo") failures.push("disable must target demo-echo");
+  if (calls[7]?.args?.name !== "demo-echo") failures.push("disable must target demo-echo");
   if (toolErrorCount !== 0) failures.push(`${toolErrorCount} tool call(s) failed or have no result`);
   if (
     expectedSelection &&
@@ -403,8 +408,8 @@ export function validateExternalHarnessRecords(
   if (calls.length !== EXTERNAL_EXPECTED_ACTIONS.length) {
     failures.push(`expected ${EXTERNAL_EXPECTED_ACTIONS.length} tool calls, observed ${calls.length}`);
   }
-  if (toolNames.length !== 1 || toolNames[0] !== HUB_TOOL) {
-    failures.push(`only ${HUB_TOOL} may be used`);
+  if (calls.some((call) => call.name !== (isReadAction(call.args?.action) ? READ_TOOL : HUB_TOOL))) {
+    failures.push(`route reads to ${READ_TOOL} and actions to ${HUB_TOOL}`);
   }
   if (JSON.stringify(actions) !== JSON.stringify(EXTERNAL_EXPECTED_ACTIONS)) {
     failures.push(`unexpected action sequence: ${actions.join(" -> ")}`);
@@ -550,23 +555,24 @@ async function readHarnessRecords(dshHome: string): Promise<unknown[]> {
 
 function smokePrompt(): string {
   return [
-    `Use exactly one tool named ${HUB_TOOL}.`,
-    "Call it exactly seven times, in this order, with exactly these JSON arguments. Do not retry and do not use any other tool:",
+    `Use ${READ_TOOL} for search, inspect, tools, skill.load and status. Use ${HUB_TOOL} for enable, call and disable.`,
+    "Make exactly eight calls, in this order, with exactly these JSON arguments. Do not retry and do not use any other tool:",
     '1. {"action":"search"}',
     '2. {"action":"inspect","name":"demo-echo"}',
-    '3. {"action":"tools","name":"demo-echo"}',
-    '4. {"action":"call","name":"demo-echo","tool":"add","payloadJson":"{\\"a\\":2,\\"b\\":3}"}',
-    '5. {"action":"skill.load","name":"ml-experiment-review"}',
-    '6. {"action":"status"}',
-    '7. {"action":"disable","name":"demo-echo"}',
-    `After all seven successful results, answer exactly ${EXPECTED_FINAL_ASSISTANT_TEXT} and nothing else.`,
+    '3. {"action":"enable","name":"demo-echo"}',
+    '4. {"action":"tools","name":"demo-echo"}',
+    '5. {"action":"call","name":"demo-echo","tool":"add","payloadJson":"{\\"a\\":2,\\"b\\":3}"}',
+    '6. {"action":"skill.load","name":"ml-experiment-review"}',
+    '7. {"action":"status"}',
+    '8. {"action":"disable","name":"demo-echo"}',
+    `After all eight successful results, answer exactly ${EXPECTED_FINAL_ASSISTANT_TEXT} and nothing else.`,
   ].join("\n");
 }
 
 function externalSmokePrompt(): string {
   return [
-    `Use exactly one tool named ${HUB_TOOL}.`,
-    "Call it exactly nine times, in this order, with exactly these JSON arguments. Do not retry and do not use any other tool:",
+    `Use ${READ_TOOL} for search, inspect, tools, skill.load and status. Use ${HUB_TOOL} for enable, call and disable.`,
+    "Make exactly nine calls, in this order, with exactly these JSON arguments. Do not retry and do not use any other tool:",
     '1. {"action":"search","query":"browser automation"}',
     '2. {"action":"inspect","name":"playwright"}',
     '3. {"action":"enable","name":"playwright"}',
@@ -587,15 +593,15 @@ async function writeJsonAtomic(filePath: string, value: unknown): Promise<void> 
   await rename(temporary, filePath);
 }
 
-async function writeIsolatedApprovedMetadata(root: string, stateDir: string): Promise<void> {
+async function writeIsolatedMetadata(root: string, stateDir: string): Promise<void> {
   const entries = await Promise.all(
-    VISIBLE_APPROVED_CAPABILITIES.map(async (name) => {
+    VISIBLE_METADATA_CAPABILITIES.map(async (name) => {
       const proposal = parseObject(
         JSON.parse(await readFile(path.join(root, "examples", "catalog", `${name}.proposal.json`), "utf8")),
       );
       const entry = asRecord(proposal?.entry);
       if (entry?.name !== name) throw new Error(`Approved metadata fixture is missing for ${name}`);
-      return { ...entry, trusted: true };
+      return { ...entry, trusted: false };
     }),
   );
   await writeJsonAtomic(path.join(stateDir, "approved.json"), { version: 1, entries });
@@ -612,7 +618,7 @@ async function writeExternalSmokeCatalog(root: string, tempHome: string): Promis
   }
   const outputDir = path.join(tempHome, "playwright-output");
   await mkdir(outputDir, { recursive: true });
-  const catalogPath = path.join(tempHome, "external-catalog.json");
+  const catalogPath = path.join(tempHome, "fixture", "external-catalog.json");
   await writeJsonAtomic(catalogPath, {
     version: 1,
     entries: [
@@ -623,7 +629,8 @@ async function writeExternalSmokeCatalog(root: string, tempHome: string): Promis
         tags: ["browser", "automation", "external", "test"],
         trusted: true,
         source: "devDependency:@playwright/mcp@0.0.79",
-        permissions: ["Starts an isolated headless browser and opens one inert data URL"],
+        toolPolicy: { browser_navigate: "allow" },
+        declaredPermissions: ["Starts an isolated headless browser and opens one inert data URL"],
         transport: {
           type: "stdio",
           command: process.execPath,
@@ -637,7 +644,7 @@ async function writeExternalSmokeCatalog(root: string, tempHome: string): Promis
         tags: ["ml", "experiment", "review"],
         trusted: true,
         source: "bundled example skill",
-        permissions: ["Reads one local Markdown file"],
+        declaredPermissions: ["Reads one local Markdown file"],
         skill: {
           type: "file",
           path: path.join(root, "data", "skills", "ml-experiment-review", "SKILL.md"),
@@ -736,6 +743,7 @@ async function main(): Promise<void> {
   );
   const tempHome = await mkdtemp(path.join(os.tmpdir(), "capability-hub-dsh-smoke-"));
   const capabilityState = path.join(tempHome, "capability-hub-state");
+  const trustDir = path.join(tempHome, "trust");
   let smokeCatalogPath = path.join(root, "data", "catalog.json");
   const managesLmStudioModel = provider === "lmstudio" || process.env.CAPABILITY_HUB_SMOKE_LOAD_MODEL === "1";
   let smokeEnvironment: NodeJS.ProcessEnv = { ...process.env };
@@ -767,8 +775,11 @@ async function main(): Promise<void> {
     await writeFile(path.join(profileDir, "cordis.patch.yml"), "[]\n", "utf8");
     if (externalPlaywright) {
       smokeCatalogPath = await writeExternalSmokeCatalog(root, tempHome);
+      const repository = new CatalogRepository(smokeCatalogPath, capabilityState, undefined, trustDir);
+      await repository.trust("playwright");
+      await repository.trust("ml-experiment-review");
     } else {
-      await writeIsolatedApprovedMetadata(root, capabilityState);
+      await writeIsolatedMetadata(root, capabilityState);
     }
 
     if (shouldAutoSelectModel) {
@@ -829,6 +840,7 @@ async function main(): Promise<void> {
     smokeEnvironment = {
       ...process.env,
       DSH_HOME: tempHome,
+      NEOXIDER_HUB_TRUST_DIR: trustDir,
       DSH_PERMISSION_MODE: "read-only",
       DSH_TELEMETRY_DISABLED: "1",
       LMSTUDIO_API_KEY: process.env.LMSTUDIO_API_KEY ?? "lm-studio-local",

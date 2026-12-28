@@ -52,7 +52,7 @@ test("proposal approval is hidden from pending results and appears only after re
   const catalogPath = path.join(root, "catalog.json");
   const stateDir = path.join(root, "state");
   await writeFile(catalogPath, JSON.stringify({ version: 1, entries: [] }), "utf8");
-  const repository = new CatalogRepository(catalogPath, stateDir);
+  const repository = new CatalogRepository(catalogPath, stateDir, undefined, root + "-trust");
   await repository.load();
 
   const proposal = await repository.saveProposal({
@@ -64,6 +64,7 @@ test("proposal approval is hidden from pending results and appears only after re
   });
   assert.deepEqual((await repository.proposals()).map((item) => item.id), [proposal.id]);
 
+  await writeFile(path.join(root, "SKILL.md"), "Approved");
   const approved = await repository.approve(proposal.id);
   assert.equal(approved.entry.trusted, true);
   assert.deepEqual(await repository.proposals(), []);
@@ -85,7 +86,7 @@ test("approval and reload reject names that duplicate the base catalog without c
     skill: { type: "file" as const, path: "unused.md" },
   };
   await writeFile(catalogPath, JSON.stringify({ version: 1, entries: [baseEntry] }), "utf8");
-  const repository = new CatalogRepository(catalogPath, stateDir);
+  const repository = new CatalogRepository(catalogPath, stateDir, undefined, root + "-trust");
   await repository.load();
   const proposal = await repository.saveProposal({ ...baseEntry, trusted: false });
   const approvedPath = path.join(stateDir, "approved.json");
@@ -97,7 +98,7 @@ test("approval and reload reject names that duplicate the base catalog without c
   await mkdir(stateDir, { recursive: true });
   await writeFile(approvedPath, JSON.stringify({ version: 1, entries: [baseEntry] }), "utf8");
   await assert.rejects(repository.load(), /Duplicate capability name: base-skill/);
-  assert.deepEqual(repository.all().map((entry) => entry.name), ["base-skill"]);
+  assert.deepEqual(repository.all(), [], "failed reload must remove stale approvals");
 });
 
 test("a streamable-http transport must be encrypted unless it is loopback", () => {

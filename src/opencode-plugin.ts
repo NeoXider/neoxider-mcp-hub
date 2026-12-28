@@ -5,7 +5,7 @@ import { createRecovery } from "./opencode-session.js";
 // An OpenCode plugin that answers a reply ending in a written hub call (see
 // opencode-recovery.ts for why a message is the only thing OpenCode lets it do). Load it
 // from the opencode config: "plugin": ["file:///<checkout>/dist/src/opencode-plugin.js"].
-// CAPABILITY_HUB_TEXT_RECOVERY=0 switches it off; CAPABILITY_HUB_TEXT_RECOVERY_TRACE=<file>
+// CAPABILITY_HUB_TEXT_RECOVERY=1 enables read-only recovery; CAPABILITY_HUB_TEXT_RECOVERY_TRACE=<file>
 // appends what it decides, which is also how to confirm that OpenCode loaded it.
 //
 // OpenCode 1.18 loads a plugin module from its default export, { id, server }; a module
@@ -13,7 +13,7 @@ import { createRecovery } from "./opencode-session.js";
 // The named factory stays exported for older loaders and for tests, and it is the only
 // function this module exports, because an older OpenCode calls every function it finds.
 export const CapabilityHubTextCallRecovery = async ({ client }: { client: OpenCodeClientLike }) => {
-  if (process.env.CAPABILITY_HUB_TEXT_RECOVERY === "0") return {};
+  if (process.env.CAPABILITY_HUB_TEXT_RECOVERY !== "1") return {};
   const traceFile = process.env.CAPABILITY_HUB_TEXT_RECOVERY_TRACE;
   const trace = (line: string): void => {
     if (!traceFile) return;

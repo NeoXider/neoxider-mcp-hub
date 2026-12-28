@@ -1,7 +1,7 @@
 {
   "name": "@neoxider/mcp-hub",
-  "version": "0.13.1",
-  "description": "One lazy MCP tool for every server and skill you own: a human-approved capability broker for any MCP client",
+  "version": "0.14.0",
+  "description": "Lazy MCP broker with separate discovery and action tools, signed approvals and per-tool policy",
   "type": "module",
   "private": false,
   "license": "MIT",
@@ -32,7 +32,7 @@
     "node": ">=22.19"
   },
   "bin": {
-    "mcp-hub": "dist/src/server.js",
+    "neoxider-mcp-hub": "dist/src/server.js",
     "capability-hub-mcp": "dist/src/server.js",
     "capability-hub-admin": "dist/src/admin.js",
     "capability-hub-client": "dist/src/client.js",
@@ -44,7 +44,7 @@
     "./package.json": "./package.json"
   },
   "files": [
-    "dist/src",
+    "dist/src", "docs/*.md", "docs/catalog.schema.json",
     "data/catalog.json",
     "data/skills",
     "examples",
@@ -59,8 +59,8 @@
     "catalog": {
       "category": "integration",
       "summary": {
-        "en": "One stable tool instead of every MCP schema you own: a lazy capability broker with measured context savings.",
-        "zh": "把全部 MCP 工具收敛为一个常驻工具：按需唤醒的懒能力代理，上下文节省均有实测数据。"
+        "en": "Discover capabilities and run approved tools on demand with separate read and action interfaces.",
+        "zh": "按需启动 MCP 服务，分别提供查询和操作工具。"
       },
       "capabilities": ["mcp", "lazy-loading", "token-optimization", "skills"]
     }
@@ -82,7 +82,7 @@
     "bench:distractors": "node bench/capture-distractors.mjs"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "1.32.2",
+    "@modelcontextprotocol/sdk": "1.32.3",
     "zod": "4.6.7"
   },
   "publishConfig": { "access": "public" },

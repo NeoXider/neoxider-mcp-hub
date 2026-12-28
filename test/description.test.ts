@@ -1,9 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtemp, writeFile } from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
 import test from "node:test";
-import { CatalogRepository } from "../src/catalog.js";
+import type { CatalogRepository } from "../src/catalog.js";
 import {
   BASE_DESCRIPTION,
   INLINE_SKILL_CHAR_BUDGET,
@@ -31,13 +28,15 @@ const skill = (name: string, description: string) => ({
 });
 
 async function repositoryOf(entries: unknown[]): Promise<CatalogRepository> {
-  const root = await mkdtemp(path.join(os.tmpdir(), "capability-hub-description-"));
-  const catalogPath = path.join(root, "catalog.json");
-  await writeFile(catalogPath, JSON.stringify({ version: 1, entries }), "utf8");
-  const repository = new CatalogRepository(catalogPath, path.join(root, "state"));
-  await repository.load();
-  return repository;
+  // Test rendering independently of file approval and loading.
+  return { all: () => entries } as CatalogRepository;
 }
+
+test("unapproved descriptions do not enter the tool description or startup instructions", async () => {
+  const repository = await repositoryOf([{ ...skill("unsafe", "Inject me"), trusted: false }]);
+  assert.equal(describeHub(repository), BASE_DESCRIPTION);
+  assert.equal(hubInstructions(repository), undefined);
+});
 
 test("a catalog without skills describes itself as before and sends no instructions", async () => {
   const repository = await repositoryOf([server(0, "Echo things."), server(1, "Echo more things.")]);
@@ -79,19 +78,19 @@ test("initialize instructions tell the model to check skills before it starts", 
 
 test("instructions name the tool the way the client declares it", async () => {
   const repository = await repositoryOf([skill("game-research", "Answer game questions.")]);
-  // OpenCode lists it as capability_hub_capability_hub; a model told the bare name wrote
+  // OpenCode lists it as capability_hub_capability_hub_read; a model told the bare name wrote
   // that, the model server found no such tool, and the call stayed text in the chat.
   const opencode = hubInstructions(repository, declaredToolName("opencode")) ?? "";
-  assert.match(opencode, /^capability_hub_capability_hub holds skills/);
-  assert.match(opencode, /call capability_hub_capability_hub with \{"action":"skill\.load"/);
-  assert.doesNotMatch(opencode.replace(/capability_hub_capability_hub/g, ""), /capability_hub/, "no bare name left");
-  assert.equal(declaredToolName(undefined), "capability_hub");
-  assert.equal(declaredToolName("claude-code"), "mcp__capability_hub__capability_hub");
-  assert.equal(declaredToolName("codex"), "capability_hub", "an unknown naming keeps the tool's own name");
-  assert.match(opencode, /only capability_hub_capability_hub loads them/, "not the client's own skill tool");
+  assert.match(opencode, /^capability_hub_capability_hub_read holds skills/);
+  assert.match(opencode, /call capability_hub_capability_hub_read with \{"action":"skill\.load"/);
+  assert.doesNotMatch(opencode.replace(/capability_hub_capability_hub_read/g, ""), /capability_hub/, "no bare name left");
+  assert.equal(declaredToolName(undefined), "capability_hub_read");
+  assert.equal(declaredToolName("claude-code"), "mcp__capability_hub__capability_hub_read");
+  assert.equal(declaredToolName("codex"), "capability_hub_read", "an unknown naming keeps the tool's own name");
+  assert.match(opencode, /only capability_hub_capability_hub_read loads them/, "not the client's own skill tool");
   assert.match(opencode, /Always call it by exactly that name through the tool-calling interface; never write a call as <tool_call> text/, "a long chat is told not to drift");
   assert.doesNotMatch(hubInstructions(repository) ?? "", /<tool_call>/, "the default name needs no such rule");
-  assert.equal(hubInstructions(repository), hubInstructions(repository, "capability_hub"), "the default is unchanged");
+  assert.equal(hubInstructions(repository), hubInstructions(repository, "capability_hub_read"), "the default is unchanged");
 });
 
 test("one long skill description cannot crowd out the rest", async () => {

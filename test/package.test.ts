@@ -15,6 +15,8 @@ test("package allowlist excludes runtime state and compiled tests", async () => 
 
   assert.deepEqual(manifest.files, [
     "dist/src",
+    "docs/*.md",
+    "docs/catalog.schema.json",
     "data/catalog.json",
     "data/skills",
     "examples",
@@ -24,6 +26,12 @@ test("package allowlist excludes runtime state and compiled tests", async () => 
     "SECURITY.md",
     "LICENSE",
   ]);
+  const bundle = `https://github.com/NeoXider/neoxider-mcp-hub/releases/download/v${manifest.version}/neoxider-mcp-hub-${manifest.version}.tgz`;
+  assert.ok(readme.includes(bundle), "Use the release bundle matching package.json");
+  for (const match of readme.matchAll(/https:\/\/github\.com\/NeoXider\/neoxider-mcp-hub\/releases\/download\/[^\s"')]+\.tgz/g)) {
+    assert.equal(match[0], bundle, "Outdated release URL");
+  }
+  assert.doesNotMatch(readme, /@neoxider\/mcp-hub(?:["'\s]|$)/, "Do not launch a floating npm package");
   assert.match(readme, new RegExp(`badge/version-${manifest.version?.replaceAll(".", "\\.")}-`));
   assert.match(
     await readFile(path.join(packageRoot, "CHANGELOG.md"), "utf8"),

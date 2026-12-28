@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp } from "node:fs/promises";
+import { CatalogRepository } from "../src/catalog.js";
+import { mkdtemp, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -56,4 +57,31 @@ test("a flag followed by another flag has no value", async () => {
   assert.equal(result.code, 0, result.stderr);
   const reply = JSON.parse(result.stdout) as { structuredContent: { total: number } };
   assert.ok(reply.structuredContent.total >= 1, "the default catalog is used");
+});
+
+test("CLI forwards the selected identity and approval store to the server", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-cli-"));
+  const catalog = path.join(root, "catalog.json");
+  const state = path.join(root, "state");
+  const trust = await mkdtemp(path.join(os.tmpdir(), "hub-cli-trust-"));
+  const skill = path.join(root, "SKILL.md");
+  await writeFile(skill, "Only visible to the scoped client");
+  await writeFile(catalog, JSON.stringify({ version: 1, entries: [{
+    name: "restricted", kind: "skill", trusted: true, clients: ["test-cli"],
+    description: "Test", skill: { type: "file", path: skill },
+  }] }));
+  await new CatalogRepository(catalog, state, undefined, trust).trust("restricted");
+  const { stdout } = await run(process.execPath, [
+    path.join(srcDir, "client.js"), "--catalog", catalog, "--state", state, "--client", "test-cli",
+    "--timeout-ms", "120000", "--action", "skill.load", "--name", "restricted",
+  ], { env: { ...process.env, NEOXIDER_HUB_TRUST_DIR: trust }, timeout: 60_000 });
+  assert.match(stdout, /Only visible to the scoped client/);
+});
+
+test("CLI rejects invalid timeout and identity flags before startup", async () => {
+  for (const [option, value] of [["--client", "Bad ID"], ["--timeout-ms", "0"], ["--timeout-ms", "2147483648"]] as const) {
+    const result = await node("client.js", [option, value, "--action", "status"]);
+    assert.equal(result.code, 1);
+    assert.ok(result.stderr.includes(option), result.stderr);
+  }
 });

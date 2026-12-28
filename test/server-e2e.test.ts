@@ -5,7 +5,9 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { CatalogRepository } from "../src/catalog.js";
+import { ElicitRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { StdioClientTransport, getDefaultEnvironment } from "@modelcontextprotocol/sdk/client/stdio.js";
 
 // The keywords every client the hub serves accepts. DeepSeek Harness checks tools against
 // this subset (plus `const` and `oneOf`, which the hub does not need) and degrades the
@@ -29,7 +31,14 @@ function unportableKeywords(schema: unknown, at = "", root = true): string[] {
   return found;
 }
 
-test("outer MCP exposes exactly one tool and proxies through it", async () => {
+async function approveFixtures(catalog: string, state: string, names: string[]) {
+  const trust = await mkdtemp(path.join(os.tmpdir(), "hub-trust-"));
+  const repository = new CatalogRepository(catalog, state, undefined, trust);
+  for (const name of names) await repository.trust(name);
+  return { ...getDefaultEnvironment(), NEOXIDER_HUB_TRUST_DIR: trust };
+}
+
+test("outer MCP separates reads from actions, denies cross-routing and elicits per call", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "capability-hub-e2e-"));
   const compiledRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
   const serverPath = path.join(compiledRoot, "src", "server.js");
@@ -44,30 +53,59 @@ test("outer MCP exposes exactly one tool and proxies through it", async () => {
           kind: "mcp",
           name: "wire-echo",
           description: "Wire-level echo test",
+          toolPolicy: { add: "deny" },
           trusted: true,
-          transport: { type: "stdio", command: process.execPath, args: [fixturePath] },
+          transport: { type: "stdio", command: process.execPath, args: [fixturePath], env: { CAPABILITY_HUB_FIXTURE_MODE: "runtime" } },
         },
       ],
     }),
     "utf8",
   );
 
+  const env = await approveFixtures(catalogPath, path.join(root, "state"), ["wire-echo"]);
   const transport = new StdioClientTransport({
+    env,
     command: process.execPath,
     args: [serverPath, "--catalog", catalogPath, "--state", path.join(root, "state")],
     stderr: "pipe",
   });
-  const client = new Client({ name: "capability-hub-e2e", version: "0.1.0" });
+  const client = new Client({ name: "capability-hub-e2e", version: "0.1.0" }, {
+    capabilities: { elicitation: { form: {} } },
+  });
+  const approvals: string[] = [];
+  client.setRequestHandler(ElicitRequestSchema, (request) => {
+    approvals.push(request.params.message);
+    return { action: "accept", content: { approve: !request.params.message.includes("reject-me") } };
+  });
   try {
     await client.connect(transport);
     const listed = await client.listTools();
-    assert.deepEqual(listed.tools.map((tool) => tool.name), ["capability_hub"]);
+    assert.deepEqual(listed.tools.map((tool) => tool.name), ["capability_hub_read", "capability_hub"]);
+    for (const tool of listed.tools) {
+      assert.equal(tool.annotations?.readOnlyHint, tool.name === "capability_hub_read");
+      assert.equal(tool.annotations?.destructiveHint, tool.name === "capability_hub");
+      assert.deepEqual(unportableKeywords(tool.inputSchema), []);
+    }
+    for (const [name, action] of [["capability_hub_read", "enable"], ["capability_hub", "status"]] as const) {
+      const wrong = await client.callTool({ name, arguments: { action, name: "wire-echo" } });
+      assert.equal(wrong.isError, true);
+    }
+    const blocked = await client.callTool({
+      name: "capability_hub", arguments: { action: "call", name: "wire-echo", tool: "add", arguments: { a: 1, b: 2 } },
+    });
+    assert.equal(blocked.isError, true);
+    assert.equal(approvals.length, 0);
+    const rejected = await client.callTool({
+      name: "capability_hub", arguments: { action: "call", name: "wire-echo", tool: "echo", arguments: { text: "reject-me" } },
+    });
+    assert.equal(rejected.isError, true);
+    assert.equal(approvals.length, 1);
     const publicSchema = JSON.stringify(listed.tools[0]?.inputSchema);
     assert.doesNotMatch(publicSchema, /\"\$ref\"|\"definitions\"|\"anyOf\"|\"oneOf\"|\"pattern\"/);
     assert.deepEqual(unportableKeywords(listed.tools[0]?.inputSchema), []);
 
     const searched = await client.callTool({
-      name: "capability_hub",
+      name: "capability_hub_read",
       arguments: { action: "search", query: "echo" },
     });
     assert.match(JSON.stringify(searched), /wire-echo/);
@@ -94,6 +132,40 @@ test("outer MCP exposes exactly one tool and proxies through it", async () => {
       },
     });
     assert.match(JSON.stringify(structured), /structured-ok/);
+    assert.equal(approvals.length, 3);
+    assert.match(approvals[2]!, /wire-echo.*echo.*structured-ok/);
+    const messages: string[] = [];
+    const waited = await client.callTool({
+      name: "capability_hub", arguments: { action: "call", name: "wire-echo", tool: "wait", arguments: { delayMs: 30 } },
+    }, undefined, { onprogress: (update) => { messages.push(update.message ?? ""); } });
+    assert.notEqual(waited.isError, true);
+    assert.ok(messages.includes("waiting"), JSON.stringify(messages));
+    for (const [input, expected] of [
+      [{ action: "prompts" }, "sample"],
+      [{ action: "resources" }, "test://sample"],
+      [{ action: "resource.read", tool: "test://sample" }, "resource body"],
+      [{ action: "prompt.get", tool: "sample", arguments: { subject: "hello" } }, "hello"],
+    ] as const) {
+      const result = await client.callTool({ name: "capability_hub", arguments: { ...input, name: "wire-echo" } });
+      assert.notEqual(result.isError, true, JSON.stringify(result));
+      assert.ok(JSON.stringify(result.content).includes(expected));
+    }
+    assert.match(approvals.at(-2)!, /@resource.read.*test:\/\/sample/);
+    assert.match(approvals.at(-1)!, /@prompt.get.*hello/);
+    const unattended = new Client({ name: "no-elicitation", version: "1" });
+    try {
+      await unattended.connect(new StdioClientTransport({
+        command: process.execPath, env, stderr: "pipe",
+        args: [serverPath, "--catalog", catalogPath, "--state", path.join(root, "state")],
+      }));
+      const refused = await unattended.callTool({
+        name: "capability_hub", arguments: { action: "call", name: "wire-echo", tool: "echo" },
+      });
+      assert.equal(refused.isError, true);
+      assert.match(JSON.stringify(refused), /denied|confirmation/);
+    } finally {
+      await unattended.close();
+    }
   } finally {
     await client.close();
   }
@@ -131,6 +203,8 @@ test("resident description carries the catalog and degrades before it can bloat"
     );
     const transport = new StdioClientTransport({
       command: process.execPath,
+      env: await approveFixtures(catalogPath, path.join(root, `state-${count}`),
+        Array.from({ length: count }, (_, index) => entry(index).name)),
       args: [serverPath, "--catalog", catalogPath, "--state", path.join(root, `state-${count}`)],
       stderr: "pipe",
     });
@@ -178,19 +252,21 @@ test("initialize instructions list the skills, and only when there are skills", 
     trusted: true,
     transport: { type: "stdio" as const, command: process.execPath, args: [fixturePath] },
   };
+  await writeFile(path.join(root, "SKILL.md"), "A test skill");
   const skill = {
     kind: "skill" as const,
     name: "timecodes",
     description: "Make stream timecodes from a VTT transcript.",
     trusted: true,
-    skill: { type: "file" as const, path: "unused.md" },
+    skill: { type: "file" as const, path: path.join(root, "SKILL.md"), allowedRoots: [root] },
   };
 
-  const initialize = async (label: string, entries: unknown[], extraArgs: string[] = []) => {
+  const initialize = async (label: string, entries: Array<{ name: string }>, extraArgs: string[] = []) => {
     const catalogPath = path.join(root, `${label}.json`);
     await writeFile(catalogPath, JSON.stringify({ version: 1, entries }), "utf8");
     const transport = new StdioClientTransport({
       command: process.execPath,
+      env: await approveFixtures(catalogPath, path.join(root, `state-${label}`), entries.map((entry) => entry.name)),
       args: [serverPath, "--catalog", catalogPath, "--state", path.join(root, `state-${label}`), ...extraArgs],
       stderr: "pipe",
     });
@@ -217,7 +293,7 @@ test("initialize instructions list the skills, and only when there are skills", 
   assert.match(optedOut.description, /timecodes: Make stream timecodes/, "opting out keeps the description list");
 
   const opencode = await initialize("opencode", [echo, skill], ["--client", "opencode"]);
-  assert.match(opencode.instructions ?? "", /call capability_hub_capability_hub with/, "named as OpenCode declares it");
-  const named = await initialize("named", [echo, skill], ["--tool-name", "mcp__hub__capability_hub"]);
-  assert.match(named.instructions ?? "", /call mcp__hub__capability_hub with/);
+  assert.match(opencode.instructions ?? "", /call capability_hub_capability_hub_read with/, "named as OpenCode declares it");
+  const named = await initialize("named", [echo, skill], ["--tool-name", "mcp__hub__capability_hub_read"]);
+  assert.match(named.instructions ?? "", /call mcp__hub__capability_hub_read with/);
 });

@@ -103,11 +103,12 @@ test("text that only quotes or cuts off a call is not treated as one", () => {
 });
 
 test("a written hub call becomes a real capability_hub call and the text keeps only the prose", async () => {
-  const out = await collect(recoverTextCalls(stream(...textReply(WRITTEN)), TYPES, () => "call_1"));
+  const written = 'Let me fetch it through the hub.\n<tool_call>{"name":"capability_hub_read","arguments":{"action":"status"}}</tool_call>';
+  const out = await collect(recoverTextCalls(stream(...textReply(written)), TYPES, () => "call_1"));
   assert.deepEqual(out, [
     { type: "block-start", index: 0, blockType: "text" },
-    { type: "text-delta", index: 0, text: WRITTEN.slice(0, 20) },
-    { type: "text-delta", index: 0, text: WRITTEN.slice(20) },
+    { type: "text-delta", index: 0, text: written.slice(0, 20) },
+    { type: "text-delta", index: 0, text: written.slice(20) },
     { type: "usage", usage: { input: 1, output: 1 } },
     { type: "block-end", index: 0, block: { type: "text", text: "Let me fetch it through the hub." } },
     { type: "block-start", index: 1, blockType: "tool-call" },
@@ -115,8 +116,8 @@ test("a written hub call becomes a real capability_hub call and the text keeps o
       type: "tool-call-delta",
       index: 1,
       id: "call_1",
-      name: "capability_hub",
-      argumentsDelta: '{"action":"call","name":"web-search-neo","tool":"web_fetch","arguments":{"url":"https://example.com"}}',
+      name: "capability_hub_read",
+      argumentsDelta: '{"action":"status"}',
     },
     {
       type: "block-end",
@@ -124,8 +125,8 @@ test("a written hub call becomes a real capability_hub call and the text keeps o
       block: {
         type: "tool-call",
         id: "call_1",
-        name: "capability_hub",
-        arguments: '{"action":"call","name":"web-search-neo","tool":"web_fetch","arguments":{"url":"https://example.com"}}',
+        name: "capability_hub_read",
+        arguments: '{"action":"status"}',
       },
     },
     { type: "finish", reason: { kind: "tool-calls" } },
@@ -135,6 +136,8 @@ test("a written hub call becomes a real capability_hub call and the text keeps o
 test("a reply is passed on unchanged when there is nothing to recover", async () => {
   const cases: StreamChunk[][] = [
     textReply("Plain answer."),
+    textReply(WRITTEN),
+    textReply('<tool_call>{"name":"capability_hub","arguments":{"action":"disable","name":"demo-echo"}}</tool_call>'),
     textReply(WRITTEN.replace("mcp__capability_hub", "web_fetch")),
     textReply(WRITTEN, { type: "finish", reason: { kind: "max-tokens" } }),
     [

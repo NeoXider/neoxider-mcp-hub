@@ -45,7 +45,7 @@ test("auto-selection refuses catalogs without an installed tool-use LLM", () => 
   );
 });
 
-function call(callId: string, args: Record<string, unknown>, name = TOOL) {
+function call(callId: string, args: Record<string, unknown>, name = ["search", "inspect", "tools", "skill.load", "status"].includes(String(args.action)) ? `${TOOL}_read` : TOOL) {
   return {
     type: "tool/call",
     data: { callId, name, arguments: JSON.stringify(args) },
@@ -79,6 +79,7 @@ function successfulRecords(): unknown[] {
   const calls = [
     call("1", { action: "search" }),
     call("2", { action: "inspect", name: "demo-echo" }),
+    call("enable", { action: "enable", name: "demo-echo" }),
     call("3", { action: "tools", name: "demo-echo" }),
     call("4", {
       action: "call",
@@ -96,6 +97,7 @@ function successfulRecords(): unknown[] {
       '{"capabilities":[{"name":"demo-echo"},{"name":"web-search-neo"},{"name":"unity-cli"}]}',
     ),
     result("2", '{"name":"demo-echo","trusted":true}'),
+    result("enable", '{"enabled":"demo-echo"}'),
     result("3", '{"tools":[{"name":"add"}]}'),
     result("4", "5"),
     result("5", '<skill_content name="ml-experiment-review">falsifiable reproducible</skill_content>'),
@@ -168,6 +170,7 @@ test("Harness receipt validation accepts only the exact successful hub workflow"
   assert.deepEqual(validation.actions, [
     "search",
     "inspect",
+    "enable",
     "tools",
     "call",
     "skill.load",
@@ -192,8 +195,8 @@ test("Harness receipt validation rejects another tool, retries, and tool errors"
   });
   assert.equal(validation.passed, false);
   assert.equal(validation.toolErrorCount, 1);
-  assert.match(validation.failures.join("\n"), /only mcp__capability_hub__capability_hub may be used/);
-  assert.match(validation.failures.join("\n"), /expected 7 tool calls, observed 8/);
+  assert.match(validation.failures.join("\n"), /route reads to mcp__capability_hub__capability_hub_read/);
+  assert.match(validation.failures.join("\n"), /expected 8 tool calls, observed 9/);
 });
 
 test("Harness receipt validation rejects extra final text and missing isolated catalog visibility", () => {
